@@ -97,6 +97,8 @@ protected:
 
     // The pointer of component interface implementation.
     std::shared_ptr<DecodeInterface> mIntfImpl;
+    // The picture size last sent to the client in a work's configUpdate.
+    ui::Size mReportedPictureSize;
     // The pointer of component interface.
     const std::shared_ptr<C2ComponentInterface> mIntf;
     // The pointer of component listener.

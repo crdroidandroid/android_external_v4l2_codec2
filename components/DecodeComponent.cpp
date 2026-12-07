@@ -160,6 +160,7 @@ c2_status_t DecodeComponent::start() {
         return C2_CORRUPTED;
     }
     mDecoderTaskRunner = mDecoderThread.task_runner();
+    mReportedPictureSize = ui::Size();
     mWeakThis = mWeakThisFactory.GetWeakPtr();
 
     c2_status_t status = C2_CORRUPTED;
@@ -522,6 +523,18 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
         return;
     }
     C2Work* work = it->second.get();
+
+    // Tell the client when the picture size changes. In ByteBuffer mode CCodec
+    // sizes its output buffers from the output format; without the update a
+    // stream larger than the configured size never fits and the codec fails.
+    const Rect& visibleRect = frame->getVisibleRect();
+    if (visibleRect.width() != mReportedPictureSize.width ||
+        visibleRect.height() != mReportedPictureSize.height) {
+        mReportedPictureSize = ui::Size(visibleRect.width(), visibleRect.height());
+        work->worklets.front()->output.configUpdate.push_back(
+                std::make_unique<C2StreamPictureSizeInfo::output>(
+                        0u, visibleRect.width(), visibleRect.height()));
+    }
 
     C2ConstGraphicBlock constBlock = std::move(frame)->getGraphicBlock();
     std::shared_ptr<C2Buffer> buffer = C2Buffer::CreateGraphicBuffer(std::move(constBlock));
