@@ -915,6 +915,13 @@ void V4L2Decoder::onVideoFrameReady(
             mBlockIdToV4L2Id.emplace(blockId, v4l2BufferId);
             ALOGV("%s(): New block %u takes over V4L2 buffer %zu", __func__, blockId,
                   v4l2BufferId);
+        } else {
+            // The pool answered after the last free V4L2 buffer went to a reused
+            // frame. Keep the block until the driver returns a buffer.
+            ALOGV("%s(): No free V4L2 buffer for block %u, keep it for later", __func__,
+                  blockId);
+            mReuseFrameQueue.push(std::make_pair(blockId, std::move(frame)));
+            return;
         }
     }
 
