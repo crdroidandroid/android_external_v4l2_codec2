@@ -6,6 +6,7 @@
 #define ANDROID_V4L2_CODEC2_COMPONENTS_DECODE_COMPONENT_H
 
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <optional>
 
@@ -141,6 +142,13 @@ protected:
     bool mPendingColorAspectsChange = false;
     // The record of frame index to update color aspects. Details as above.
     uint64_t mPendingColorAspectsChangeFrameIndex;
+
+    // H.264 picture rectangles from the SPS of each codec config work, keyed by
+    // the frame index they start at. The driver may report a new crop a frame
+    // late (a crop-only change raises no resolution change), so frames take
+    // the crop of the SPS they were decoded with.
+    std::deque<std::pair<uint64_t, Rect>> mPendingSpsCrops;
+    std::optional<Rect> mSpsCrop;
 
     // The device task runner and its sequence checker. We should interact with
     // |mDevice| on this.

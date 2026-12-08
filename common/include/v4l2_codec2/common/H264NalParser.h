@@ -33,6 +33,19 @@ public:
 
     // Find the H.264 video's color aspects in the current SPS NAL.
     bool findCodedColorAspects(ColorAspects* colorAspects) override;
+
+    // The picture rectangle of the decoded frames, from the SPS frame cropping fields.
+    struct PictureCrop {
+        uint32_t left;
+        uint32_t top;
+        uint32_t width;
+        uint32_t height;
+    };
+    // Find the picture crop in the current SPS NAL.
+    bool findPictureCrop(PictureCrop* crop);
+
+private:
+    bool parseSPS(ColorAspects* colorAspects, PictureCrop* crop);
 };
 
 }  // namespace android

@@ -27,6 +27,9 @@ public:
     // Getter and setter of the visible rectangle.
     void setVisibleRect(const Rect& visibleRect);
     const Rect& getVisibleRect() const;
+    // The size of the wrapped graphic block.
+    uint32_t blockWidth() const { return mGraphicBlock->width(); }
+    uint32_t blockHeight() const { return mGraphicBlock->height(); }
 
     // Getter and setter of the bitstream ID of the corresponding input bitstream.
     void setBitstreamId(int32_t bitstreamId);

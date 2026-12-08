@@ -44,6 +44,18 @@ int32_t frameIndexToBitstreamId(c2_cntr64_t frameIndex) {
     return static_cast<int32_t>(frameIndex.peeku() & 0x3FFFFFFF);
 }
 
+std::optional<Rect> parseH264PictureCrop(const C2ConstLinearBlock& input) {
+    C2ReadView view = input.map().get();
+    if (view.error() != C2_OK) return std::nullopt;
+    H264NalParser parser(view.data(), view.capacity());
+    if (!parser.locateSPS()) return std::nullopt;
+    H264NalParser::PictureCrop crop;
+    if (!parser.findPictureCrop(&crop)) return std::nullopt;
+    ALOGV("Parsed picture crop from SPS: (%u,%u) %ux%u", crop.left, crop.top, crop.width,
+          crop.height);
+    return Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height);
+}
+
 bool parseCodedColorAspects(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec,
                             C2StreamColorAspectsInfo::input* codedAspects) {
     C2ReadView view = input.map().get();
@@ -241,6 +253,8 @@ void DecodeComponent::stopTask() {
 
     reportAbandonedWorks();
     mIsDraining = false;
+    mPendingSpsCrops.clear();
+    mSpsCrop.reset();
 
     releaseTask();
 }
@@ -451,6 +465,12 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
             mPendingColorAspectsChange = true;
             mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
         }
+        if (mIntfImpl->getVideoCodec() == VideoCodec::H264) {
+            std::optional<Rect> crop = parseH264PictureCrop(linearBlock);
+            if (crop) {
+                mPendingSpsCrops.emplace_back(work->input.ordinal.frameIndex.peeku(), *crop);
+            }
+        }
     }
 
     processWorkBuffer(bitstreamId, linearBlock);
@@ -575,6 +595,20 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
         return;
     }
     C2Work* work = it->second.get();
+
+    // Use the crop of the SPS this frame was decoded with (H.264).
+    const uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
+    while (!mPendingSpsCrops.empty() && mPendingSpsCrops.front().first <= frameIndex) {
+        mSpsCrop = mPendingSpsCrops.front().second;
+        mPendingSpsCrops.pop_front();
+    }
+    if (mSpsCrop && mSpsCrop->right <= static_cast<int32_t>(frame->blockWidth()) &&
+        mSpsCrop->bottom <= static_cast<int32_t>(frame->blockHeight()) &&
+        !(frame->getVisibleRect() == *mSpsCrop)) {
+        ALOGV("Frame %" PRIu64 ": SPS crop %s replaces %s", frameIndex,
+              toString(*mSpsCrop).c_str(), toString(frame->getVisibleRect()).c_str());
+        frame->setVisibleRect(*mSpsCrop);
+    }
 
     // Tell the client when the picture size changes. In ByteBuffer mode CCodec
     // sizes its output buffers from the output format; without the update a

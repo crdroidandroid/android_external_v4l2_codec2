@@ -99,6 +99,15 @@ uint8_t H264NalParser::type() const {
 
 bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
     ALOG_ASSERT(colorAspects);
+    return parseSPS(colorAspects, nullptr);
+}
+
+bool H264NalParser::findPictureCrop(PictureCrop* crop) {
+    ALOG_ASSERT(crop);
+    return parseSPS(nullptr, crop);
+}
+
+bool H264NalParser::parseSPS(ColorAspects* colorAspects, PictureCrop* crop) {
     ALOG_ASSERT(type() == kSPSType);
 
     // Unfortunately we can't directly jump to the Video Usability Information (VUI) parameters that
@@ -114,15 +123,18 @@ bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
     br.skipBits(16);        // constraint flags + reserved bits + level_idc
     parseUE(&br, &unused);  // seq_parameter_set_id
 
+    uint32_t chromaFormatIDC = 1;  // 4:2:0 unless the high profiles say otherwise
+    uint32_t separateColourPlaneFlag = 0;
+
     if (profileIDC == kProfileIDCHigh || profileIDC == kProfileIDHigh10 ||
         profileIDC == kProfileIDHigh422 || profileIDC == kProfileIDHigh444Predictive ||
         profileIDC == kProfileIDCAVLC444 || profileIDC == kProfileIDScalableBaseline ||
         profileIDC == kProfileIDScalableHigh || profileIDC == kProfileIDSMultiviewHigh ||
         profileIDC == kProfileIDStereoHigh) {
-        uint32_t chromaFormatIDC;
         if (!parseUE(&br, &chromaFormatIDC)) return false;
         if (chromaFormatIDC == kYUV444Idc) {  // chroma_format_idc
-            br.skipBits(1);                   // separate_colour_plane_flag
+            if (!br.getBitsGraceful(1, &separateColourPlaneFlag))
+                return false;  // separate_colour_plane_flag
         }
 
         parseUE(&br, &unused);  // bit_depth_luma_minus8
@@ -158,8 +170,10 @@ bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
 
     parseUE(&br, &unused);  // num_ref_frames
     br.skipBits(1);         // gaps_in_frame_num_value_allowed_flag
-    parseUE(&br, &unused);  // pic_width_in_mbs_minus1
-    parseUE(&br, &unused);  // pic_height_in_map_units_minus1
+    uint32_t picWidthInMbsMinus1;
+    uint32_t picHeightInMapUnitsMinus1;
+    if (!parseUE(&br, &picWidthInMbsMinus1)) return false;        // pic_width_in_mbs_minus1
+    if (!parseUE(&br, &picHeightInMapUnitsMinus1)) return false;  // pic_height_in_map_units_minus1
     uint32_t frameMbsOnlyFlag;
     if (!br.getBitsGraceful(1, &frameMbsOnlyFlag)) return false;  // frame_mbs_only_flag
     if (!frameMbsOnlyFlag) {
@@ -169,12 +183,34 @@ bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
 
     uint32_t frameCroppingFlag;
     if (!br.getBitsGraceful(1, &frameCroppingFlag)) return false;  // frame_cropping_flag
+    uint32_t cropLeft = 0, cropRight = 0, cropTop = 0, cropBottom = 0;
     if (frameCroppingFlag) {
-        parseUE(&br, &unused);  // frame_cropping_rect_left_offset
-        parseUE(&br, &unused);  // frame_cropping_rect_right_offset
-        parseUE(&br, &unused);  // frame_cropping_rect_top_offset
-        parseUE(&br, &unused);  // frame_cropping_rect_bottom_offset
+        if (!parseUE(&br, &cropLeft)) return false;    // frame_cropping_rect_left_offset
+        if (!parseUE(&br, &cropRight)) return false;   // frame_cropping_rect_right_offset
+        if (!parseUE(&br, &cropTop)) return false;     // frame_cropping_rect_top_offset
+        if (!parseUE(&br, &cropBottom)) return false;  // frame_cropping_rect_bottom_offset
     }
+
+    if (crop) {
+        // H.264 7.4.2.1.1: crop offsets count in chroma sample units.
+        const uint32_t chromaArrayType = separateColourPlaneFlag ? 0 : chromaFormatIDC;
+        const uint32_t subWidthC = (chromaArrayType == 1 || chromaArrayType == 2) ? 2 : 1;
+        const uint32_t subHeightC = (chromaArrayType == 1) ? 2 : 1;
+        const uint32_t cropUnitX = chromaArrayType ? subWidthC : 1;
+        const uint32_t cropUnitY =
+                (chromaArrayType ? subHeightC : 1) * (2 - frameMbsOnlyFlag);
+        const uint64_t width = (picWidthInMbsMinus1 + 1ull) * 16;
+        const uint64_t height = (picHeightInMapUnitsMinus1 + 1ull) * 16 * (2 - frameMbsOnlyFlag);
+        const uint64_t cropX = cropUnitX * (uint64_t(cropLeft) + cropRight);
+        const uint64_t cropY = cropUnitY * (uint64_t(cropTop) + cropBottom);
+        if (cropX >= width || cropY >= height) return false;
+        crop->left = cropUnitX * cropLeft;
+        crop->top = cropUnitY * cropTop;
+        crop->width = width - cropX;
+        crop->height = height - cropY;
+        return true;
+    }
+    if (!colorAspects) return false;
 
     uint32_t vuiParametersPresentFlag;
     if (!br.getBitsGraceful(1, &vuiParametersPresentFlag))
