@@ -430,10 +430,10 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         // can be extracted directly from VP9 bitstream. Ignore CSD if it was passed.
         reportWorkIfFinished(bitstreamId);
         return;
-    } else if ((!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) ||
-               mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
-        // Try to parse color aspects from bitstream for CSD work of non-secure H264 codec or HEVC
-        // codec (HEVC will only be CENCv3 which is parseable for secure).
+    } else if (!mIsSecure && (mIntfImpl->getVideoCodec() == VideoCodec::H264 ||
+                              mIntfImpl->getVideoCodec() == VideoCodec::HEVC)) {
+        // Try to parse color aspects from bitstream for CSD work of non-secure H264 and HEVC
+        // codecs. Secure input lives in content-protected memory the CPU cannot map.
         C2StreamColorAspectsInfo::input codedAspects = {0u};
         if (parseCodedColorAspects(linearBlock, mIntfImpl->getVideoCodec(), &codedAspects)) {
             std::vector<std::unique_ptr<C2SettingResult>> failures;

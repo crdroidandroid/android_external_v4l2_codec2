@@ -64,6 +64,11 @@ private:
 
     std::shared_ptr<C2ReflectorHelper> mReflector;
 
+    // Store parameters: C2StoreIonUsageInfo, which the framework's ION allocator asks the
+    // "default" store for to place every linear buffer of a codec client.
+    struct Interface;
+    std::unique_ptr<Interface> mInterface;
+
     std::mutex mCachedFactoriesLock;
     std::map<C2String, std::unique_ptr<::C2ComponentFactory>> mCachedFactories
             GUARDED_BY(mCachedFactoriesLock);

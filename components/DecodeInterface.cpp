@@ -339,12 +339,16 @@ DecodeInterface::DecodeInterface(const std::string& name,
                     .build());
 
     bool secureMode = name.find(".secure") != std::string::npos;
-    const C2Allocator::id_t inputAllocators[] = {secureMode ? V4L2AllocatorId::SECURE_LINEAR
+    // Secure decoders use the platform allocators too: the framework cannot resolve
+    // V4L2AllocatorId::SECURE_* (they only exist in the vendor plugin store) and falls back to
+    // these anyway. Protection comes from the READ_PROTECTED usage: the client's ION allocator
+    // maps it to the secure heap through this store's ion-usage parameter, and gralloc gives
+    // PROTECTED output buffers from the content-protection pixel heap.
+    const C2Allocator::id_t inputAllocators[] = {secureMode ? C2PlatformAllocatorStore::ION
                                                             : C2AllocatorStore::DEFAULT_LINEAR};
 
     const C2Allocator::id_t outputAllocators[] = {C2PlatformAllocatorStore::GRALLOC};
-    const C2Allocator::id_t surfaceAllocator =
-            secureMode ? V4L2AllocatorId::SECURE_GRAPHIC : C2PlatformAllocatorStore::BUFFERQUEUE;
+    const C2Allocator::id_t surfaceAllocator = C2PlatformAllocatorStore::BUFFERQUEUE;
     const C2BlockPool::local_id_t outputBlockPools[] = {C2BlockPool::BASIC_GRAPHIC};
 
     addParameter(

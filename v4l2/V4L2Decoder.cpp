@@ -26,7 +26,11 @@
 #include <v4l2_codec2/plugin_store/DmabufHelpers.h>
 
 namespace android {
+
 namespace {
+
+// msm_vidc private control V4L2_CID_MPEG_VIDC_VIDEO_SECURE (V4L2_CID_MPEG_MSM_VIDC_BASE + 16)
+constexpr uint32_t kV4L2CidVidcSecure = V4L2_CTRL_CLASS_MPEG | 0x2000 | 16;
 
 // Extra buffers for transmitting in the whole video pipeline.
 constexpr size_t kNumExtraOutputBuffers = 4;
@@ -145,6 +149,16 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     if (!mDevice->hasCapabilities(V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING)) {
         ALOGE("Device does not have VIDEO_M2M_MPLANE and STREAMING capabilities.");
         return false;
+    }
+
+    // A secure session is decided when the driver opens its firmware session, on the first
+    // S_FMT of the bitstream queue, so the control has to be set before any format.
+    if (mIsSecure) {
+        struct v4l2_control ctrl = {.id = kV4L2CidVidcSecure, .value = 1};
+        if (mDevice->ioctl(VIDIOC_S_CTRL, &ctrl) != 0) {
+            ALOGE("Failed to enable secure mode (VIDIOC_S_CTRL %#x)", kV4L2CidVidcSecure);
+            return false;
+        }
     }
 
     if (!tryV4L2DecoderCmd(false)) {
