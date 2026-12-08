@@ -884,9 +884,21 @@ void V4L2Decoder::onVideoFrameReady(
         outputBuffer = mOutputQueue->getFreeBuffer(v4l2BufferId);
         ALOG_ASSERT(v4l2BufferId == outputBuffer->bufferId());
     } else {
-        // If this happens, this is a bug in VideoFramePool. It should never
-        // provide more blocks than we have V4L2 buffers.
-        ALOGE("Got more different blocks than we have V4L2 buffers for.");
+        // A block we have not seen while every V4L2 buffer already has one: the
+        // output surface changed and its BufferQueue allocated new buffers. The
+        // old blocks are gone or held by the client, so hand the new block a free
+        // V4L2 buffer (DMABUF memory takes any dmabuf on QBUF) and forget the
+        // block that used it before.
+        outputBuffer = mOutputQueue->getFreeBuffer();
+        if (outputBuffer) {
+            const size_t v4l2BufferId = outputBuffer->bufferId();
+            for (auto it = mBlockIdToV4L2Id.begin(); it != mBlockIdToV4L2Id.end();) {
+                it = (it->second == v4l2BufferId) ? mBlockIdToV4L2Id.erase(it) : std::next(it);
+            }
+            mBlockIdToV4L2Id.emplace(blockId, v4l2BufferId);
+            ALOGV("%s(): New block %u takes over V4L2 buffer %zu", __func__, blockId,
+                  v4l2BufferId);
+        }
     }
 
     if (!outputBuffer) {

@@ -163,18 +163,6 @@ void VideoFramePool::destroyTask() {
     mFetchWeakThisFactory.InvalidateWeakPtrs();
 }
 
-bool VideoFramePool::shouldDropBuffer(uint32_t bufferId) {
-    if (mBuffers.size() < mMaxBufferCount) {
-        return false;
-    }
-
-    if (mBuffers.find(bufferId) != mBuffers.end()) {
-        return false;
-    }
-
-    return true;
-}
-
 bool VideoFramePool::getVideoFrame(GetVideoFrameCB cb) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mClientTaskRunner->RunsTasksInCurrentSequence());
@@ -249,15 +237,11 @@ void VideoFramePool::getVideoFrameTask() {
         bufferId = getBufferIdFromGraphicBlock(*mBlockPool, *block);
 
         if (bufferId) {
+            // A new id is not dropped once mMaxBufferCount ids were seen: after the
+            // output surface changes, the new BufferQueue allocates new buffers and
+            // dropping them would starve the decoder forever. The decoder maps new
+            // ids onto its free V4L2 buffers.
             ALOGV("%s(): Got buffer with id = %u", __func__, *bufferId);
-
-            if (shouldDropBuffer(*bufferId)) {
-                // We drop buffer, since we got more then needed.
-                ALOGV("%s(): Dropping allocated buffer with id = %u", __func__, *bufferId);
-                bufferId = std::nullopt;
-                block.reset();
-                err = C2_TIMED_OUT;
-            }
         }
     }
 
@@ -290,7 +274,6 @@ void VideoFramePool::getVideoFrameTask() {
         // Only pass the frame + id pair if both have successfully been obtained.
         // Otherwise exit the loop so a nullopt is passed to the client.
         frameWithBlockId = std::make_pair(std::move(frame), *bufferId);
-        mBuffers.insert(*bufferId);
     } else {
         ALOGE("%s(): Failed to generate VideoFrame or get the buffer id.", __func__);
     }
