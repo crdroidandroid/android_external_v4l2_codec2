@@ -28,6 +28,8 @@ public:
     // interfaces for the client component.
     c2_status_t status() const { return mInitStatus; }
     C2BlockPool::local_id_t getBlockPoolId() const { return mOutputBlockPoolIds->m.values[0]; }
+    // Output pixel format the client asked for (flexible 8-bit, P010 or a Surface).
+    uint32_t getPixelFormat() const { return mPixelFormat->value; }
     std::optional<VideoCodec> getVideoCodec() const { return mVideoCodec; }
 
     static uint32_t getOutputDelay(VideoCodec codec);
@@ -89,6 +91,7 @@ private:
     std::shared_ptr<C2PortSurfaceAllocatorTuning::output> mOutputSurfaceAllocatorId;
     // Component uses this ID to fetch corresponding output block pool from platform.
     std::shared_ptr<C2PortBlockPoolsTuning::output> mOutputBlockPoolIds;
+    std::shared_ptr<C2StreamPixelFormatInfo::output> mPixelFormat;
     // The color aspects parsed from input bitstream. This parameter should be configured by
     // component while decoding.
     std::shared_ptr<C2StreamColorAspectsInfo::input> mCodedColorAspects;

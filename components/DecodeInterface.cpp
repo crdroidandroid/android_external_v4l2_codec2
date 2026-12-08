@@ -411,6 +411,19 @@ DecodeInterface::DecodeInterface(const std::string& name,
                     .withSetter(DefaultColorAspectsSetter)
                     .build());
 
+    // 10-bit streams come out as P010. A ByteBuffer client that keeps the
+    // default flexible 8-bit format gets them converted (DecodeComponent);
+    // IMPLEMENTATION_DEFINED is listed so a Surface is told apart and keeps P010.
+    addParameter(DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
+                         .withDefault(new C2StreamPixelFormatInfo::output(
+                                 0u, HAL_PIXEL_FORMAT_YCBCR_420_888))
+                         .withFields({C2F(mPixelFormat, value)
+                                              .oneOf({HAL_PIXEL_FORMAT_YCBCR_420_888,
+                                                      HAL_PIXEL_FORMAT_YCBCR_P010,
+                                                      HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED})})
+                         .withSetter(Setter<decltype(*mPixelFormat)>::StrictValueWithNoDeps)
+                         .build());
+
     // At this moment v4l2_codec2 support decoding this information only for
     // unprotected H264 and both protected and unprotected HEVC.
     if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC) {

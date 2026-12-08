@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include <C2Component.h>
 #include <C2ComponentFactory.h>
@@ -77,6 +78,7 @@ protected:
     void detectNoShowFrameWorksAndReportIfFinished(const C2WorkOrdinalStruct& currOrdinal);
 
     // Finish callbacks of each method.
+    std::optional<C2ConstGraphicBlock> convertTo8Bit(const C2ConstGraphicBlock& src);
     void onOutputFrameReady(std::unique_ptr<VideoFrame> frame);
     void onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status);
     void onDrainDone(VideoDecoder::DecodeStatus status);
@@ -97,6 +99,8 @@ protected:
 
     // The pointer of component interface implementation.
     std::shared_ptr<DecodeInterface> mIntfImpl;
+    // The client's output block pool, for 8-bit copies of 10-bit frames.
+    std::shared_ptr<C2BlockPool> mOutputBlockPool;
     // The picture size last sent to the client in a work's configUpdate.
     ui::Size mReportedPictureSize;
     // The pointer of component interface.

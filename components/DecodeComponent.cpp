@@ -12,7 +12,9 @@
 #include <linux/videodev2.h>
 #include <stdint.h>
 
+#include <cstring>
 #include <memory>
+#include <optional>
 
 #include <C2.h>
 #include <C2PlatformSupport.h>
@@ -206,6 +208,7 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
         return nullptr;
     }
 
+    mOutputBlockPool = blockPool;
     return VideoFramePool::Create(std::move(blockPool), numBuffers, size, pixelFormat, mIsSecure,
                                   mDecoderTaskRunner);
 }
@@ -511,6 +514,55 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
     }
 }
 
+// A 10-bit (P010) frame for a client that asked for flexible 8-bit YUV: the
+// framework won't convert across bit depths, so copy the top 8 bits of each
+// sample into an 8-bit block. Returns nullopt for 8-bit frames.
+std::optional<C2ConstGraphicBlock> DecodeComponent::convertTo8Bit(
+        const C2ConstGraphicBlock& src) {
+    if (!mOutputBlockPool) return std::nullopt;
+    C2GraphicView srcView = src.map().get();
+    if (srcView.error() != C2_OK) return std::nullopt;
+    const C2PlanarLayout& sl = srcView.layout();
+    if (sl.type != C2PlanarLayout::TYPE_YUV || sl.numPlanes < 3 ||
+        sl.planes[C2PlanarLayout::PLANE_Y].allocatedDepth != 16) {
+        return std::nullopt;
+    }
+    const C2Rect crop = src.crop();
+    std::shared_ptr<C2GraphicBlock> dst;
+    c2_status_t err = mOutputBlockPool->fetchGraphicBlock(
+            crop.width, crop.height, HAL_PIXEL_FORMAT_YCBCR_420_888,
+            C2MemoryUsage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE), &dst);
+    if (err != C2_OK || !dst) {
+        ALOGE("No 8-bit block for a 10-bit frame (%d)", err);
+        return std::nullopt;
+    }
+    C2GraphicView dstView = dst->map().get();
+    if (dstView.error() != C2_OK) return std::nullopt;
+    const C2PlanarLayout& dl = dstView.layout();
+
+    for (uint32_t p = 0; p < 3; p++) {
+        const C2PlaneInfo& si = sl.planes[p];
+        const C2PlaneInfo& di = dl.planes[p];
+        const uint32_t w = crop.width / si.colSampling;
+        const uint32_t h = crop.height / si.rowSampling;
+        const uint8_t* s = srcView.data()[p] +
+                           (ptrdiff_t)(crop.top / si.rowSampling) * si.rowInc +
+                           (ptrdiff_t)(crop.left / si.colSampling) * si.colInc;
+        uint8_t* d = dstView.data()[p];
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t* sr = s + (ptrdiff_t)y * si.rowInc;
+            uint8_t* dr = d + (ptrdiff_t)y * di.rowInc;
+            for (uint32_t x = 0; x < w; x++) {
+                // P010 keeps the sample in the high bits of each 16-bit word.
+                uint16_t v;
+                memcpy(&v, sr + (ptrdiff_t)x * si.colInc, sizeof(v));
+                dr[(ptrdiff_t)x * di.colInc] = (uint8_t)(v >> 8);
+            }
+        }
+    }
+    return dst->share(C2Rect(crop.width, crop.height), C2Fence());
+}
+
 void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     ALOGV("%s(bitstreamId=%d)", __func__, frame->getBitstreamId());
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
@@ -537,6 +589,10 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     }
 
     C2ConstGraphicBlock constBlock = std::move(frame)->getGraphicBlock();
+    if (mIntfImpl->getPixelFormat() == HAL_PIXEL_FORMAT_YCBCR_420_888) {
+        std::optional<C2ConstGraphicBlock> converted = convertTo8Bit(constBlock);
+        if (converted) constBlock = std::move(*converted);
+    }
     std::shared_ptr<C2Buffer> buffer = C2Buffer::CreateGraphicBuffer(std::move(constBlock));
     if (mPendingColorAspectsChange &&
         work->input.ordinal.frameIndex.peeku() >= mPendingColorAspectsChangeFrameIndex) {
