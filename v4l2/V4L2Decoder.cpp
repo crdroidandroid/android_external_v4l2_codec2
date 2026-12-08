@@ -687,6 +687,9 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         if (bytesUsed > 0) {
             ALOGV("Send output frame(bitstreamId=%d) to client", bitstreamId);
             frame->setBitstreamId(bitstreamId);
+            // The crop can change without a resolution change (a new sequence
+            // that still fits the buffers), and that raises no event: re-read it.
+            mVisibleRect = getVisibleRect(mCodedSize);
             frame->setVisibleRect(mVisibleRect);
             mOutputCb.Run(std::move(frame));
         } else {
