@@ -255,10 +255,14 @@ bool V4L2Decoder::setupInitialOutput() {
         return false;
     }
 
+    // A secure session maps only secure buffers (msm_vidc refuses a non-secure
+    // CAPTURE buffer and fails the session), so this one has to be protected too.
+    uint32_t eosUsage = GraphicBuffer::USAGE_HW_VIDEO_ENCODER;
+    if (mIsSecure) eosUsage |= GraphicBuffer::USAGE_PROTECTED;
     mInitialEosBuffer =
             new GraphicBuffer(mCodedSize.getWidth(), mCodedSize.getHeight(),
-                              static_cast<PixelFormat>(HalPixelFormat::YCBCR_420_888),
-                              GraphicBuffer::USAGE_HW_VIDEO_ENCODER, "V4L2DecodeComponent");
+                              static_cast<PixelFormat>(HalPixelFormat::YCBCR_420_888), eosUsage,
+                              "V4L2DecodeComponent");
 
     if (mInitialEosBuffer->initCheck() != NO_ERROR) {
         return false;
