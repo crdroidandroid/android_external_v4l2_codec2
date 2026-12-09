@@ -34,6 +34,9 @@ namespace {
 
 // msm_vidc private control V4L2_CID_MPEG_VIDC_VIDEO_SECURE (V4L2_CID_MPEG_MSM_VIDC_BASE + 16)
 constexpr uint32_t kV4L2CidVidcSecure = V4L2_CTRL_CLASS_MPEG | 0x2000 | 16;
+// msm_vidc private control V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE (V4L2_CID_MPEG_MSM_VIDC_BASE + 119),
+// in Q16. msm_vidc sizes the core clock from it and assumes 30 fps until told.
+constexpr uint32_t kV4L2CidVidcFrameRate = V4L2_CTRL_CLASS_MPEG | 0x2000 | 119;
 
 // Extra buffers for transmitting in the whole video pipeline.
 constexpr size_t kNumExtraOutputBuffers = 4;
@@ -1196,6 +1199,18 @@ const char* V4L2Decoder::StateToString(State state) {
     case State::Error:
         return "Error";
     }
+}
+
+void V4L2Decoder::setFrameRate(uint32_t fps) {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    struct v4l2_control ctrl = {.id = kV4L2CidVidcFrameRate, .value = static_cast<int32_t>(fps << 16)};
+    if (mDevice->ioctl(VIDIOC_S_CTRL, &ctrl) != 0) {
+        ALOGW("Failed to set frame rate %u (VIDIOC_S_CTRL %#x): errno %d", fps,
+              kV4L2CidVidcFrameRate, errno);
+        return;
+    }
+    ALOGI("Frame rate set to %u", fps);
 }
 
 }  // namespace android

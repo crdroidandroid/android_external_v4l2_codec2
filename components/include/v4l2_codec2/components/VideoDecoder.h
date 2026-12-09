@@ -37,6 +37,8 @@ public:
     virtual void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) = 0;
     virtual void drain(DecodeCB drainCb) = 0;
     virtual void flush() = 0;
+    // Tells the decoder the stream's frame rate, so it can clock for it.
+    virtual void setFrameRate(uint32_t /*fps*/) {}
 };
 
 }  // namespace android

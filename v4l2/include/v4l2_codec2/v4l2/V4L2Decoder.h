@@ -49,6 +49,7 @@ public:
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
     void drain(DecodeCB drainCb) override;
     void flush() override;
+    void setFrameRate(uint32_t fps) override;
 
 private:
     static constexpr size_t kNumInputBuffers = 16;

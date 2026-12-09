@@ -70,6 +70,8 @@ protected:
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
     void processWork(const int32_t bitstreamId, const C2Work* work);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
+    // Measures the input frame rate from work timestamps and passes changes to |mDecoder|.
+    void updateFrameRate(uint64_t timestampUs);
 
     // Get the buffer pool.
     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,
@@ -149,6 +151,13 @@ protected:
     // the crop of the SPS they were decoded with.
     std::deque<std::pair<uint64_t, Rect>> mPendingSpsCrops;
     std::optional<Rect> mSpsCrop;
+
+    // Input frame rate measurement: timestamp span and count of the current window,
+    // and the last rate given to |mDecoder| (0 = none yet).
+    uint64_t mRateMinTs = 0;
+    uint64_t mRateMaxTs = 0;
+    uint32_t mRateCount = 0;
+    uint32_t mFrameRate = 0;
 
     // The device task runner and its sequence checker. We should interact with
     // |mDevice| on this.

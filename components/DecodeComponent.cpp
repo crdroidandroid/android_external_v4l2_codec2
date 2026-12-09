@@ -8,6 +8,7 @@
 
 #include <v4l2_codec2/components/DecodeComponent.h>
 
+#include <algorithm>
 #include <inttypes.h>
 #include <linux/videodev2.h>
 #include <stdint.h>
@@ -481,7 +482,38 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
+    updateFrameRate(work->input.ordinal.timestamp.peeku());
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+void DecodeComponent::updateFrameRate(uint64_t timestampUs) {
+    // Frames per measurement window. Decode order differs from display order with
+    // B-frames, so the rate comes from the span of the window, not from neighbours.
+    constexpr uint32_t kWindow = 32;
+    constexpr uint64_t kGapUs = 1000000;
+    constexpr uint32_t kMinFps = 30;  // msm_vidc's default; never clock below it.
+    constexpr uint32_t kMaxFps = 240;
+
+    if (mRateCount == 0 || timestampUs + kGapUs < mRateMinTs || timestampUs > mRateMaxTs + kGapUs) {
+        // First frame, a seek or a gap: start a new window.
+        mRateMinTs = mRateMaxTs = timestampUs;
+        mRateCount = 1;
+        return;
+    }
+    mRateMinTs = std::min(mRateMinTs, timestampUs);
+    mRateMaxTs = std::max(mRateMaxTs, timestampUs);
+    if (++mRateCount < kWindow) return;
+
+    const uint64_t span = mRateMaxTs - mRateMinTs;
+    mRateCount = 0;
+    if (span == 0) return;
+    uint32_t fps = static_cast<uint32_t>(((kWindow - 1) * 1000000ull + span / 2) / span);
+    fps = std::clamp(fps, kMinFps, kMaxFps);
+    if (mFrameRate != 0 && fps + 2 > mFrameRate && fps < mFrameRate + 2) return;
+
+    ALOGV("Input frame rate %u fps", fps);
+    mFrameRate = fps;
+    mDecoder->setFrameRate(fps);
 }
 
 void DecodeComponent::processWorkBuffer(const int32_t bitstreamId,
