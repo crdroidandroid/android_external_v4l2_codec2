@@ -98,9 +98,12 @@ private:
 
     std::optional<size_t> getNumOutputBuffers();
     std::optional<struct v4l2_format> getFormatInfo();
-    Rect getVisibleRect(const ui::Size& codedSize);
+    // |valid| is set to false when the driver's rectangle was unusable and the
+    // coded size is returned in its place.
+    Rect getVisibleRect(const ui::Size& codedSize, bool* valid = nullptr);
     bool sendV4L2DecoderCmd(bool start);
     bool tryV4L2DecoderCmd(bool start);
+    bool queueInitialEosBuffer();
     bool needsInputCopy(const ConstBitstreamBuffer& buffer) const;
     bool queueInputCopy();
 

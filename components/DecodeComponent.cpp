@@ -482,6 +482,15 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
+    // H.264 streams may carry a new SPS in-band (an adaptive stream switching
+    // resolution has no codec config work for it): its crop starts at this frame.
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) {
+        std::optional<Rect> crop = parseH264PictureCrop(linearBlock);
+        if (crop) {
+            mPendingSpsCrops.emplace_back(work->input.ordinal.frameIndex.peeku(), *crop);
+        }
+    }
+
     updateFrameRate(work->input.ordinal.timestamp.peeku());
     processWorkBuffer(bitstreamId, linearBlock);
 }
@@ -489,7 +498,8 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
 void DecodeComponent::updateFrameRate(uint64_t timestampUs) {
     // Frames per measurement window. Decode order differs from display order with
     // B-frames, so the rate comes from the span of the window, not from neighbours.
-    constexpr uint32_t kWindow = 32;
+    // The first window is short: until the rate is known the driver clocks for 30 fps.
+    const uint32_t kWindow = mFrameRate == 0 ? 8 : 32;
     constexpr uint64_t kGapUs = 1000000;
     constexpr uint32_t kMinFps = 30;  // msm_vidc's default; never clock below it.
     constexpr uint32_t kMaxFps = 240;

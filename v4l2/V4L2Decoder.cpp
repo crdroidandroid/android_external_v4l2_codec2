@@ -34,6 +34,12 @@ namespace {
 
 // msm_vidc private control V4L2_CID_MPEG_VIDC_VIDEO_SECURE (V4L2_CID_MPEG_MSM_VIDC_BASE + 16)
 constexpr uint32_t kV4L2CidVidcSecure = V4L2_CTRL_CLASS_MPEG | 0x2000 | 16;
+
+// The errors msm_vidc refuses a session with when it has no room for one more
+// (524 is the kernel's ENOTSUPP).
+bool isOutOfResources(int err) {
+    return err == 524 || err == EBUSY || err == ENOMEM;
+}
 // msm_vidc private control V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE (V4L2_CID_MPEG_MSM_VIDC_BASE + 119),
 // in Q16. msm_vidc sizes the core clock from it and assumes 30 fps until told.
 constexpr uint32_t kV4L2CidVidcFrameRate = V4L2_CTRL_CLASS_MPEG | 0x2000 | 119;
@@ -150,7 +156,10 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
 
     const uint32_t inputPixelFormat = V4L2Device::videoCodecToPixFmt(codec);
     if (!mDevice->open(V4L2Device::Type::kDecoder, inputPixelFormat)) {
-        ALOGE("Failed to open device for %s", VideoCodecToString(codec));
+        // msm_vidc fails the open itself over its total session limit.
+        const int err = errno;
+        mOutOfResources = isOutOfResources(err);
+        ALOGE("Failed to open device for %s: errno %d", VideoCodecToString(codec), err);
         return false;
     }
 
@@ -167,7 +176,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
             // msm_vidc refuses a secure session over its secure instance limit
             // with ENOTSUPP (524): that is a resource shortage, not a fault.
             const int err = errno;
-            mOutOfResources = err == 524 || err == EBUSY || err == ENOMEM;
+            mOutOfResources = isOutOfResources(err);
             ALOGE("Failed to enable secure mode (VIDIOC_S_CTRL %#x): errno %d",
                   kV4L2CidVidcSecure, err);
             return false;
@@ -195,12 +204,19 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
         ALOGE("Failed to create V4L2 queue.");
         return false;
     }
+    // msm_vidc checks its session, load and per-codec limits when the formats
+    // are set and the queues start (the VP9 session limit at the bitstream
+    // S_FMT): being refused there is a resource shortage too.
     if (!setupInputFormat(inputPixelFormat, inputBufferSize)) {
-        ALOGE("Failed to setup input format.");
+        const int err = errno;
+        mOutOfResources = isOutOfResources(err);
+        ALOGE("Failed to setup input format: errno %d", err);
         return false;
     }
     if (!setupInitialOutput()) {
-        ALOGE("Unable to setup initial output");
+        const int err = errno;
+        mOutOfResources = isOutOfResources(err);
+        ALOGE("Unable to setup initial output: errno %d", err);
         return false;
     }
 
@@ -263,12 +279,6 @@ bool V4L2Decoder::setupInitialOutput() {
         return false;
     }
 
-    std::optional<V4L2WritableBufferRef> eosBuffer = mOutputQueue->getFreeBuffer();
-    if (!eosBuffer) {
-        ALOGE("Failed to acquire initial EOS buffer");
-        return false;
-    }
-
     // A secure session maps only secure buffers (msm_vidc refuses a non-secure
     // CAPTURE buffer and fails the session), so this one has to be protected too.
     uint32_t eosUsage = GraphicBuffer::USAGE_HW_VIDEO_ENCODER;
@@ -279,6 +289,18 @@ bool V4L2Decoder::setupInitialOutput() {
                               "V4L2DecodeComponent");
 
     if (mInitialEosBuffer->initCheck() != NO_ERROR) {
+        return false;
+    }
+
+    return queueInitialEosBuffer();
+}
+
+bool V4L2Decoder::queueInitialEosBuffer() {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    std::optional<V4L2WritableBufferRef> eosBuffer = mOutputQueue->getFreeBuffer();
+    if (!eosBuffer) {
+        ALOGE("Failed to acquire initial EOS buffer");
         return false;
     }
 
@@ -688,6 +710,13 @@ void V4L2Decoder::flush() {
     mInputQueue->streamon();
     if (isOutputStreaming) {
         mOutputQueue->streamon();
+        // STREAMOFF returned the initial buffer too. Before the first resolution
+        // change it is the only CAPTURE buffer, and the decoder does not report
+        // the stream's sequence without one.
+        if (mInitialEosBuffer && !queueInitialEosBuffer()) {
+            onError();
+            return;
+        }
     }
 
     // If there is no free buffer at mOutputQueue, tryFetchVideoFrame() should be triggerred after
@@ -790,7 +819,11 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
             frame->setBitstreamId(bitstreamId);
             // The crop can change without a resolution change (a new sequence
             // that still fits the buffers), and that raises no event: re-read it.
-            mVisibleRect = getVisibleRect(mCodedSize);
+            // A rectangle that does not fit the buffers belongs to another
+            // sequence: keep the current one rather than report the coded size.
+            bool valid = true;
+            const Rect rect = getVisibleRect(mCodedSize, &valid);
+            if (valid) mVisibleRect = rect;
             frame->setVisibleRect(mVisibleRect);
             mOutputCb.Run(std::move(frame));
         } else {
@@ -1082,7 +1115,8 @@ std::optional<struct v4l2_format> V4L2Decoder::getFormatInfo() {
     return format;
 }
 
-Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
+Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize, bool* valid) {
+    if (valid) *valid = true;
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
@@ -1114,6 +1148,7 @@ Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
     if (!contains(Rect(codedSize.width, codedSize.height), rect)) {
         ALOGW("visible rectangle %s is not inside coded size %s", toString(rect).c_str(),
               toString(codedSize).c_str());
+        if (valid) *valid = false;
         return Rect(codedSize.width, codedSize.height);
     }
     if (rect.isEmpty()) {
