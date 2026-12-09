@@ -15,6 +15,7 @@
 #include <base/callback.h>
 #include <base/memory/weak_ptr.h>
 
+#include <C2Buffer.h>
 #include <ui/GraphicBuffer.h>
 #include <ui/Rect.h>
 #include <ui/Size.h>
@@ -41,7 +42,8 @@ public:
     static std::unique_ptr<VideoDecoder> Create(
             uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
             const size_t minNumOutputBuffers, GetPoolCB getPoolCB, OutputCB outputCb,
-            ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure);
+            ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
+            bool* outOfResources = nullptr);
     ~V4L2Decoder() override;
 
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
@@ -98,6 +100,8 @@ private:
     Rect getVisibleRect(const ui::Size& codedSize);
     bool sendV4L2DecoderCmd(bool start);
     bool tryV4L2DecoderCmd(bool start);
+    bool needsInputCopy(const ConstBitstreamBuffer& buffer) const;
+    bool queueInputCopy();
 
     void setState(State newState);
     void onError();
@@ -121,6 +125,8 @@ private:
     // access frames in order to provide extra meta information (like checking
     // for pending DRC).
     bool mIsSecure;
+    // start() failed because the driver has no room for another session.
+    bool mOutOfResources = false;
     VideoCodec mCodec;
 
     // Tracks the last DMA buffer ID which was used for a given V4L2 input
@@ -130,6 +136,13 @@ private:
     // The next input buffer ID to allocate. Note that since we don't un-allocate
     // ids, all entries less than this in mLastDmaBufferId are valid.
     size_t mNextInputBufferId = 0;
+
+    // The driver needs every input dmabuf to be at least its input buffer
+    // size. A client's own block (block model) can be smaller: such input is
+    // copied into a block of that size, one per V4L2 input buffer.
+    size_t mInputBufferSize = 0;
+    std::shared_ptr<C2BlockPool> mInputCopyPool;
+    std::shared_ptr<C2LinearBlock> mInputCopyBlocks[kNumInputBuffers];
 
     size_t mMinNumOutputBuffers = 0;
     GetPoolCB mGetPoolCb;

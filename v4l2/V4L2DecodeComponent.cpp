@@ -99,6 +99,7 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
 
     // ::base::Unretained(this) is safe here because |mDecoder| is always destroyed before
     // |mDecoderThread| is stopped, so |*this| is always valid during |mDecoder|'s lifetime.
+    bool outOfResources = false;
     mDecoder = V4L2Decoder::Create(mDebugStreamId, *codec, inputBufferSize, minNumOutputBuffers,
                                    ::base::BindRepeating(&V4L2DecodeComponent::getVideoFramePool,
                                                          ::base::Unretained(this)),
@@ -106,9 +107,11 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
                                                          ::base::Unretained(this)),
                                    ::base::BindRepeating(&V4L2DecodeComponent::reportError,
                                                          ::base::Unretained(this), C2_CORRUPTED),
-                                   mDecoderTaskRunner, mIsSecure);
+                                   mDecoderTaskRunner, mIsSecure, &outOfResources);
     if (!mDecoder) {
         ALOGE("Failed to create V4L2Decoder for %s", VideoCodecToString(*codec));
+        // MediaCodec reports C2_NO_MEMORY as ERROR_INSUFFICIENT_RESOURCE.
+        if (outOfResources) *status = C2_NO_MEMORY;
         return;
     }
 

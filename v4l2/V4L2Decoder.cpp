@@ -8,7 +8,9 @@
 
 #include <v4l2_codec2/v4l2/V4L2Decoder.h>
 
+#include <errno.h>
 #include <stdint.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <vector>
@@ -16,6 +18,7 @@
 #include <base/bind.h>
 #include <base/files/scoped_file.h>
 #include <base/memory/ptr_util.h>
+#include <C2PlatformSupport.h>
 #include <log/log.h>
 #include <utils/Trace.h>
 
@@ -74,11 +77,13 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
 std::unique_ptr<VideoDecoder> V4L2Decoder::Create(
         uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb,
-        scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure) {
+        scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
+        bool* outOfResources) {
     std::unique_ptr<V4L2Decoder> decoder =
             ::base::WrapUnique<V4L2Decoder>(new V4L2Decoder(debugStreamId, taskRunner));
     if (!decoder->start(codec, inputBufferSize, minNumOutputBuffers, std::move(getPoolCb),
                         std::move(outputCb), std::move(errorCb), isSecure)) {
+        if (outOfResources) *outOfResources = decoder->mOutOfResources;
         return nullptr;
     }
     return decoder;
@@ -156,7 +161,12 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     if (mIsSecure) {
         struct v4l2_control ctrl = {.id = kV4L2CidVidcSecure, .value = 1};
         if (mDevice->ioctl(VIDIOC_S_CTRL, &ctrl) != 0) {
-            ALOGE("Failed to enable secure mode (VIDIOC_S_CTRL %#x)", kV4L2CidVidcSecure);
+            // msm_vidc refuses a secure session over its secure instance limit
+            // with ENOTSUPP (524): that is a resource shortage, not a fault.
+            const int err = errno;
+            mOutOfResources = err == 524 || err == EBUSY || err == ENOMEM;
+            ALOGE("Failed to enable secure mode (VIDIOC_S_CTRL %#x): errno %d",
+                  kV4L2CidVidcSecure, err);
             return false;
         }
     }
@@ -222,6 +232,7 @@ bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t
         return false;
     }
     ALOG_ASSERT(format->fmt.pix_mp.pixelformat == inputPixelFormat);
+    mInputBufferSize = format->fmt.pix_mp.plane_fmt[0].sizeimage;
 
     if (mInputQueue->allocateBuffers(kNumInputBuffers, V4L2_MEMORY_DMABUF) == 0) {
         ALOGE("Failed to allocate input buffer.");
@@ -480,6 +491,11 @@ void V4L2Decoder::pumpDecodeRequest() {
             return;
         }
 
+        if (needsInputCopy(*mDecodeRequests.front().buffer)) {
+            if (!queueInputCopy()) return;
+            continue;
+        }
+
         auto dma_buf_id = getDmabufId(mDecodeRequests.front().buffer->dmabuf.handle()->data[0]);
         if (!dma_buf_id) {
             ALOGE("Failed to get dmabuf id");
@@ -549,6 +565,77 @@ void V4L2Decoder::pumpDecodeRequest() {
     }
 }
 
+bool V4L2Decoder::needsInputCopy(const ConstBitstreamBuffer& buffer) const {
+    // Secure input lives in memory the CPU cannot read.
+    if (mIsSecure || mInputBufferSize == 0) return false;
+    const off_t size = lseek(buffer.dmabuf.handle()->data[0], 0, SEEK_END);
+    return size > 0 && static_cast<size_t>(size) < mInputBufferSize;
+}
+
+// Copies the front request into a block of the driver's input size and queues
+// it. Returns false when decoding has to pause (no free buffer) or failed.
+bool V4L2Decoder::queueInputCopy() {
+    std::optional<V4L2WritableBufferRef> inputBuffer = mInputQueue->getFreeBuffer();
+    if (!inputBuffer) {
+        ALOGV("There is no free input buffer.");
+        return false;
+    }
+    const size_t index = inputBuffer->bufferId();
+
+    auto request = std::move(mDecodeRequests.front());
+    mDecodeRequests.pop();
+    const int32_t bitstreamId = request.buffer->id;
+
+    std::shared_ptr<C2LinearBlock>& block = mInputCopyBlocks[index];
+    if (!block) {
+        if (!mInputCopyPool &&
+            GetCodec2BlockPool(C2BlockPool::BASIC_LINEAR, nullptr, &mInputCopyPool) != C2_OK) {
+            ALOGE("Failed to get a linear block pool for input copies");
+            std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
+            onError();
+            return false;
+        }
+        if (mInputCopyPool->fetchLinearBlock(
+                    mInputBufferSize, {C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE},
+                    &block) != C2_OK) {
+            ALOGE("Failed to allocate a %zu-byte input copy", mInputBufferSize);
+            std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
+            onError();
+            return false;
+        }
+    }
+
+    const size_t size = request.buffer->size;
+    {
+        C2ReadView src = request.buffer->dmabuf.map().get();
+        C2WriteView dst = block->map().get();
+        if (src.error() != C2_OK || dst.error() != C2_OK || size > dst.capacity() ||
+            size > src.capacity()) {
+            ALOGE("Failed to copy %zu input bytes", size);
+            std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
+            onError();
+            return false;
+        }
+        memcpy(dst.data(), src.data(), size);
+    }
+
+    const int fd = block->handle()->data[0];
+    if (auto id = getDmabufId(fd)) mLastDmaBufferId[index] = *id;
+
+    ALOGV("QBUF copied input to input queue, bitstreamId=%d, size=%zu", bitstreamId, size);
+    inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
+    inputBuffer->setPlaneDataOffset(0, 0);
+    inputBuffer->setPlaneBytesUsed(0, size);
+    if (!std::move(*inputBuffer).queueDMABuf({fd})) {
+        ALOGE("%s(): Failed to QBUF to input queue, bitstreamId=%d", __func__, bitstreamId);
+        std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
+        onError();
+        return false;
+    }
+    mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
+    return true;
+}
+
 void V4L2Decoder::flush() {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
@@ -616,6 +703,13 @@ void V4L2Decoder::flush() {
     }
 
     setState(State::Idle);
+
+    // A source change the decoder raised while the queues were being stopped
+    // (a flush right after start, before the first one was handled) is still
+    // pending; polling was off then, so look for it now instead of waiting
+    // for an event that has already arrived.
+    mTaskRunner->PostTask(FROM_HERE,
+                          ::base::BindOnce(&V4L2Decoder::serviceDeviceTask, mWeakThis, true));
 }
 
 void V4L2Decoder::serviceDeviceTask(bool event) {
