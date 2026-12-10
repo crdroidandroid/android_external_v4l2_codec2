@@ -1645,10 +1645,11 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
     case V4L2_PIX_FMT_VP9:
     case V4L2_PIX_FMT_VP9_FRAME:
         if (!getSupportedLevels(VideoCodec::VP9, &levels)) {
-            ALOGW("Driver doesn't support QUERY VP9 levels, use default values, 1-5");
+            ALOGW("Driver doesn't support QUERY VP9 levels, use default values, 1-5.2");
             levels = {C2Config::LEVEL_VP9_1,   C2Config::LEVEL_VP9_1_1, C2Config::LEVEL_VP9_2,
                       C2Config::LEVEL_VP9_2_1, C2Config::LEVEL_VP9_3,   C2Config::LEVEL_VP9_3_1,
-                      C2Config::LEVEL_VP9_4,   C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5};
+                      C2Config::LEVEL_VP9_4,   C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5,
+                      C2Config::LEVEL_VP9_5_1, C2Config::LEVEL_VP9_5_2};
         }
         break;
     case V4L2_PIX_FMT_HEVC:
