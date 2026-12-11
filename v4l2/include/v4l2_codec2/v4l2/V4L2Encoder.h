@@ -164,6 +164,10 @@ private:
     size_t mOutputBufferCount = kOutputBufferCount;
     // A key frame was requested for the next frame.
     bool mKeyFrameRequested = false;
+    // The node has the standard rate control controls (see configureDevice()).
+    bool mStdRc = false;
+    bool mH264 = false;
+    bool mVp8 = false;
 
 
     // The V4L2 device and associated queues used to interact with the device.

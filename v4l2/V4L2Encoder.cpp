@@ -311,15 +311,24 @@ void V4L2Encoder::requestKeyframe() {
 }
 
 void V4L2Encoder::markLtr(uint32_t id) {
-    setCtrl(kVidcMarkLtrFrame, static_cast<int32_t>(id));
+    setCtrl(mStdRc ? V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX : kVidcMarkLtrFrame,
+            static_cast<int32_t>(id));
 }
 
 void V4L2Encoder::useLtr(uint32_t idMask) {
-    setCtrl(kVidcUseLtrFrame, static_cast<int32_t>(idMask));
+    setCtrl(mStdRc ? V4L2_CID_MPEG_VIDEO_USE_LTR_FRAMES : kVidcUseLtrFrame,
+            static_cast<int32_t>(idMask));
 }
 
 void V4L2Encoder::setFrameQp(int32_t qp) {
-    setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, qp);
+    // The I frame QP is the one the firmware takes while running.
+    if (mStdRc && mH264) {
+        setCtrl(V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, qp);
+    } else if (mStdRc && mVp8) {
+        setCtrl(V4L2_CID_MPEG_VIDEO_VPX_I_FRAME_QP, qp);
+    } else {
+        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, qp);
+    }
 }
 
 VideoPixelFormat V4L2Encoder::inputFormat() const {
@@ -683,6 +692,13 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
 
     const bool h264 = isH264(c.profile);
     const bool hevc = isHevc(c.profile);
+    const bool vp8 = isVp8(c.profile);
+
+    // Newer kernels give the node the standard rate control controls (standard QP, CQ and layer
+    // semantics). Older ones pass the driver's controls of the same IDs through, with the
+    // driver's meaning: packed QP ranges, CQ = 5.
+    const bool stdRc = mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY);
+    ALOGI("%s rate control controls", stdRc ? "standard" : "driver");
 
     // Profile and level.
     if (h264) {
@@ -705,7 +721,7 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
     // Rate control. Intra refresh and LTR only work under CBR in this firmware.
     int32_t rc = kVidcRcVbr;
     if (c.bitrateMode == C2Config::BITRATE_IGNORE) {
-        rc = kVidcRcCq;
+        rc = stdRc ? V4L2_MPEG_VIDEO_BITRATE_MODE_CQ : kVidcRcCq;
     } else if (c.bitrateMode == C2Config::BITRATE_CONST ||
                c.bitrateMode == C2Config::BITRATE_CONST_SKIP_ALLOWED ||
                c.intraRefreshPeriod > 0 || c.ltrCount > 0) {
@@ -714,8 +730,9 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
     if (!setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, rc, true)) return false;
     // Must follow the mode: the driver takes the mode when rate control is enabled.
     setCtrl(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
-    if (rc == kVidcRcCq) {
-        setCtrl(kVidcCompressionQuality, static_cast<int32_t>(std::clamp(c.quality, 1u, 100u)));
+    if (c.bitrateMode == C2Config::BITRATE_IGNORE) {
+        setCtrl(stdRc ? V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY : kVidcCompressionQuality,
+                static_cast<int32_t>(std::clamp(c.quality, 1u, 100u)));
     } else {
         if (!setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(c.bitrate), true))
             return false;
@@ -733,44 +750,127 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
         setCtrl(V4L2_CID_MPEG_VIDEO_B_FRAMES, static_cast<int32_t>(c.bFrames));
     }
 
-    // QP bounds, packed I | P << 8 | B << 16 for every codec. Unset fields take the full range.
-    auto pack = [](int32_t i, int32_t p, int32_t b, int32_t dflt) {
-        auto v = [dflt](int32_t x) { return static_cast<uint32_t>(x < 0 ? dflt : x) & 0xff; };
-        return static_cast<int32_t>(v(i) | (v(p) << 8) | (v(b) << 16));
-    };
-    const int32_t qpMax = isVp8(c.profile) ? 127 : 51;
-    const int32_t qpMin = isVp8(c.profile) ? 0 : 1;
-    if (c.minQpI >= 0 || c.minQpP >= 0 || c.minQpB >= 0) {
-        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, pack(c.minQpI, c.minQpP, c.minQpB, qpMin));
+    // QP bounds and initial QPs.
+    if (stdRc) {
+        // Per frame type, standard meaning.
+        struct QpCtrls { uint32_t minI, maxI, minP, maxP, minB, maxB, initI, initP, initB; };
+        static const QpCtrls kH264 = {
+                V4L2_CID_MPEG_VIDEO_H264_I_FRAME_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_MAX_QP,
+                V4L2_CID_MPEG_VIDEO_H264_P_FRAME_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_P_FRAME_MAX_QP,
+                V4L2_CID_MPEG_VIDEO_H264_B_FRAME_MIN_QP, V4L2_CID_MPEG_VIDEO_H264_B_FRAME_MAX_QP,
+                V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,     V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP,
+                V4L2_CID_MPEG_VIDEO_H264_B_FRAME_QP};
+        static const QpCtrls kHevc = {
+                V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_MIN_QP, V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_MAX_QP,
+                V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_MIN_QP, V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_MAX_QP,
+                V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_MIN_QP, V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_MAX_QP,
+                V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP,     V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP,
+                V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP};
+        if (h264 || hevc) {
+            const QpCtrls& q = h264 ? kH264 : kHevc;
+            if (c.minQpI >= 0) setCtrl(q.minI, c.minQpI);
+            if (c.maxQpI >= 0) setCtrl(q.maxI, c.maxQpI);
+            if (c.minQpP >= 0) setCtrl(q.minP, c.minQpP);
+            if (c.maxQpP >= 0) setCtrl(q.maxP, c.maxQpP);
+            if (c.minQpB >= 0) setCtrl(q.minB, c.minQpB);
+            if (c.maxQpB >= 0) setCtrl(q.maxB, c.maxQpB);
+            if (c.initQpI >= 0) setCtrl(q.initI, c.initQpI);
+            if (c.initQpP >= 0) setCtrl(q.initP, c.initQpP);
+            if (c.initQpB >= 0) setCtrl(q.initB, c.initQpB);
+        } else if (vp8) {
+            // One range for all frame types: the tightest of the requested ones.
+            int32_t lo = std::max({c.minQpI, c.minQpP, c.minQpB});
+            int32_t hi = -1;
+            for (int32_t v : {c.maxQpI, c.maxQpP, c.maxQpB}) {
+                if (v >= 0) hi = hi < 0 ? v : std::min(hi, v);
+            }
+            if (lo >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_VPX_MIN_QP, lo);
+            if (hi >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_VPX_MAX_QP, hi);
+            if (c.initQpI >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_VPX_I_FRAME_QP, c.initQpI);
+            if (c.initQpP >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_VPX_P_FRAME_QP, c.initQpP);
+        }
+    } else {
+        // Packed I | P << 8 | B << 16 for every codec; unset fields take the full range.
+        auto pack = [](int32_t i, int32_t p, int32_t b, int32_t dflt) {
+            auto v = [dflt](int32_t x) { return static_cast<uint32_t>(x < 0 ? dflt : x) & 0xff; };
+            return static_cast<int32_t>(v(i) | (v(p) << 8) | (v(b) << 16));
+        };
+        const int32_t qpMax = vp8 ? 127 : 51;
+        const int32_t qpMin = vp8 ? 0 : 1;
+        if (c.minQpI >= 0 || c.minQpP >= 0 || c.minQpB >= 0) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, pack(c.minQpI, c.minQpP, c.minQpB, qpMin));
+        }
+        if (c.maxQpI >= 0 || c.maxQpP >= 0 || c.maxQpB >= 0) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, pack(c.maxQpI, c.maxQpP, c.maxQpB, qpMax));
+        }
+        if (c.initQpI >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, c.initQpI);
+        if (c.initQpP >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, c.initQpP);
+        if (c.initQpB >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP, c.initQpB);
     }
-    if (c.maxQpI >= 0 || c.maxQpP >= 0 || c.maxQpB >= 0) {
-        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, pack(c.maxQpI, c.maxQpP, c.maxQpB, qpMax));
-    }
-    if (c.initQpI >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, c.initQpI);
-    if (c.initQpP >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, c.initQpP);
-    if (c.initQpB >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP, c.initQpB);
+    mStdRc = stdRc;
+    mH264 = h264;
+    mVp8 = vp8;
 
     // Intra refresh: the whole picture every |intraRefreshPeriod| frames.
     if (c.intraRefreshPeriod > 0) {
-        setCtrl(kVidcIntraRefreshRandom, static_cast<int32_t>(c.intraRefreshPeriod));
-    }
-
-    // Temporal layers (hierarchical P) with per-layer bitrate shares.
-    if ((h264 || hevc) && c.temporalLayers > 1) {
-        setCtrl(kVidcMaxHierCodingLayer, static_cast<int32_t>(c.temporalLayers));
-        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_TYPE, V4L2_MPEG_VIDEO_HEVC_HIERARCHICAL_CODING_P);
-        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_LAYER, static_cast<int32_t>(c.temporalLayers));
-        static const uint32_t kLayerBr[] = {
-                V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L0_BR, V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L1_BR,
-                V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L2_BR, V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L3_BR,
-                V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L4_BR, V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L5_BR};
-        for (size_t i = 0; i < c.layerBitrateRatios.size() && i < 6; ++i) {
-            setCtrl(kLayerBr[i],
-                    static_cast<int32_t>(c.bitrate * c.layerBitrateRatios[i] / 100.0f));
+        if (stdRc) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE,
+                    V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_RANDOM);
+            setCtrl(V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD,
+                    static_cast<int32_t>(c.intraRefreshPeriod));
+        } else {
+            setCtrl(kVidcIntraRefreshRandom, static_cast<int32_t>(c.intraRefreshPeriod));
         }
     }
 
-    if ((h264 || hevc) && c.ltrCount > 0) setCtrl(kVidcLtrCount, static_cast<int32_t>(c.ltrCount));
+    // Temporal layers (hierarchical P).
+    if ((h264 || hevc) && c.temporalLayers > 1) {
+        const int32_t layers = static_cast<int32_t>(c.temporalLayers);
+        if (h264 && stdRc) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING, 1);
+            setCtrl(V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING_TYPE,
+                    V4L2_MPEG_VIDEO_H264_HIERARCHICAL_CODING_P);
+            setCtrl(V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING_LAYER, layers);
+        } else {
+            if (!stdRc) setCtrl(kVidcMaxHierCodingLayer, layers);
+            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_TYPE,
+                    V4L2_MPEG_VIDEO_HEVC_HIERARCHICAL_CODING_P);
+            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_LAYER, layers);
+        }
+        // Per-layer bit rates (standard controls only): the C2 ratios are cumulative up to each
+        // layer, the last layer takes the rest.
+        if (stdRc && !c.layerBitrateRatios.empty()) {
+            static const uint32_t kH264Br[] = {
+                    V4L2_CID_MPEG_VIDEO_H264_HIER_CODING_L0_BR,
+                    V4L2_CID_MPEG_VIDEO_H264_HIER_CODING_L1_BR,
+                    V4L2_CID_MPEG_VIDEO_H264_HIER_CODING_L2_BR,
+                    V4L2_CID_MPEG_VIDEO_H264_HIER_CODING_L3_BR,
+                    V4L2_CID_MPEG_VIDEO_H264_HIER_CODING_L4_BR,
+                    V4L2_CID_MPEG_VIDEO_H264_HIER_CODING_L5_BR};
+            static const uint32_t kHevcBr[] = {
+                    V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L0_BR,
+                    V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L1_BR,
+                    V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L2_BR,
+                    V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L3_BR,
+                    V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L4_BR,
+                    V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L5_BR};
+            const uint32_t* br = h264 ? kH264Br : kHevcBr;
+            float prev = 0.0f;
+            for (int32_t i = 0; i < layers && i < 6; ++i) {
+                float cum = i < static_cast<int32_t>(c.layerBitrateRatios.size())
+                                    ? c.layerBitrateRatios[i]
+                                    : 1.0f;
+                cum = std::clamp(cum, prev, 1.0f);
+                setCtrl(br[i], static_cast<int32_t>((cum - prev) * c.bitrate));
+                prev = cum;
+            }
+        }
+    }
+
+    if ((h264 || hevc) && c.ltrCount > 0) {
+        setCtrl(stdRc ? V4L2_CID_MPEG_VIDEO_LTR_COUNT : kVidcLtrCount,
+                static_cast<int32_t>(c.ltrCount));
+    }
 
     // VUI colour description.
     if (c.colorRange || c.colorPrimaries || c.colorTransfer || c.colorMatrix) {

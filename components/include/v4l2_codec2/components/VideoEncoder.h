@@ -48,7 +48,7 @@ struct EncoderConfig {
     uint32_t bFrames = 0;
     // Temporal layers (hierarchical P), 0 or 1 = off.
     uint32_t temporalLayers = 0;
-    // Per-layer share of the bitrate, in percent of the total, for |temporalLayers| layers.
+    // C2 layering ratios: the share of the bitrate used by layers 0..i, for all but the top layer.
     std::vector<float> layerBitrateRatios;
     // Long-term reference frames, 0 = off.
     uint32_t ltrCount = 0;
