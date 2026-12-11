@@ -51,6 +51,29 @@ C2R DecodeInterface::ProfileLevelSetter(bool /* mayBlock */,
 }
 
 // static
+C2R DecodeInterface::HdrStaticInfoSetter(bool /* mayBlock */,
+                                         C2P<C2StreamHdrStaticInfo::output>& me) {
+    // Same bounds as the fields declared below; values come from the container.
+#define CLAMP_HDR_FIELD(field, max)                                  \
+    if (me.v.field > (max)) me.set().field = (max);               \
+    else if (me.v.field < 0) me.set().field = 0;
+    CLAMP_HDR_FIELD(mastering.red.x, 1)
+    CLAMP_HDR_FIELD(mastering.red.y, 1)
+    CLAMP_HDR_FIELD(mastering.green.x, 1)
+    CLAMP_HDR_FIELD(mastering.green.y, 1)
+    CLAMP_HDR_FIELD(mastering.blue.x, 1)
+    CLAMP_HDR_FIELD(mastering.blue.y, 1)
+    CLAMP_HDR_FIELD(mastering.white.x, 1)
+    CLAMP_HDR_FIELD(mastering.white.y, 1)
+    CLAMP_HDR_FIELD(mastering.maxLuminance, 65535.0)
+    CLAMP_HDR_FIELD(mastering.minLuminance, 6.5535)
+    CLAMP_HDR_FIELD(maxCll, 65535.0)
+    CLAMP_HDR_FIELD(maxFall, 65535.0)
+#undef CLAMP_HDR_FIELD
+    return C2R::Ok();
+}
+
+// static
 C2R DecodeInterface::SizeSetter(bool /* mayBlock */,
                                 C2P<C2StreamPictureSizeInfo::output>& videoSize) {
     return videoSize.F(videoSize.v.width)
@@ -373,6 +396,34 @@ DecodeInterface::DecodeInterface(const std::string& name,
                                  C2F(mOutputBlockPoolIds, m.values).inRange(0, 1)})
                     .withSetter(Setter<C2PortBlockPoolsTuning::output>::NonStrictValuesWithNoDeps)
                     .build());
+
+    // HDR10: 10-bit HEVC, VP9 and AV1 can carry PQ content. The framework only lists the HDR
+    // profiles (HEVCProfileMain10HDR10, ...) of a decoder that declares HDR static info on its
+    // output, so without this a secure HEVC decoder reports no HDR support to apps (Netflix).
+    if (*mVideoCodec == VideoCodec::HEVC || *mVideoCodec == VideoCodec::VP9 ||
+        *mVideoCodec == VideoCodec::AV1) {
+        helper->addStructDescriptors<C2MasteringDisplayColorVolumeStruct, C2ColorXyStruct>();
+        C2HdrStaticMetadataStruct defaultStaticInfo{};
+        addParameter(
+                DefineParam(mHdrStaticInfo, C2_PARAMKEY_HDR_STATIC_INFO)
+                        .withDefault(new C2StreamHdrStaticInfo::output(0u, defaultStaticInfo))
+                        .withFields({
+                                C2F(mHdrStaticInfo, mastering.red.x).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.red.y).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.green.x).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.green.y).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.blue.x).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.blue.y).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.white.x).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.white.y).inRange(0, 1),
+                                C2F(mHdrStaticInfo, mastering.maxLuminance).inRange(0, 65535),
+                                C2F(mHdrStaticInfo, mastering.minLuminance).inRange(0, 6.5535),
+                                C2F(mHdrStaticInfo, maxCll).inRange(0, 65535),
+                                C2F(mHdrStaticInfo, maxFall).inRange(0, 65535),
+                        })
+                        .withSetter(HdrStaticInfoSetter)
+                        .build());
+    }
 
     addParameter(
             DefineParam(mDefaultColorAspects, C2_PARAMKEY_DEFAULT_COLOR_ASPECTS)

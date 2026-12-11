@@ -50,6 +50,8 @@ private:
     template <typename T>
     static C2R DefaultColorAspectsSetter(bool mayBlock, C2P<T>& def);
 
+    static C2R HdrStaticInfoSetter(bool mayBlock, C2P<C2StreamHdrStaticInfo::output>& me);
+
     static C2R MergedColorAspectsSetter(bool mayBlock,
                                         C2P<C2StreamColorAspectsInfo::output>& merged,
                                         const C2P<C2StreamColorAspectsTuning::output>& def,
@@ -102,6 +104,10 @@ private:
     // former has higher priority. This parameter is used for component to provide color aspects
     // as C2Info in decoded output buffers.
     std::shared_ptr<C2StreamColorAspectsInfo::output> mColorAspects;
+    // HDR static metadata (SMPTE ST 2086 mastering display, CTA-861.3 light levels) of the
+    // stream, configured by the client from the container. CCodec copies it onto every output
+    // buffer, and declaring it is what makes the framework list the HDR10 profiles.
+    std::shared_ptr<C2StreamHdrStaticInfo::output> mHdrStaticInfo;
 
     c2_status_t mInitStatus;
     std::optional<VideoCodec> mVideoCodec;
