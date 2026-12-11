@@ -70,6 +70,8 @@ struct EncoderConfig {
     float operatingRate = 0.0f;
     // Real-time priority (0) or best effort (1); -1 = driver default.
     int32_t priority = -1;
+    // Regions of interest may be set per frame (H.264/HEVC).
+    bool roi = false;
 };
 
 class VideoEncoder {
@@ -85,6 +87,10 @@ public:
         uint32_t sizeImage = 0;
     };
     static constexpr VideoPixelFormat kInputPixelFormat = VideoPixelFormat::NV12;
+    // A region of interest in visible-frame pixels and its QP offset (negative: better quality).
+    struct RoiRect {
+        int32_t left, top, width, height, qpOffset;
+    };
 
     // The peak bitrate in function of the target bitrate, used when the bitrate mode is VBR.
     static constexpr uint32_t kPeakBitrateMultiplier = 2u;
@@ -104,6 +110,9 @@ public:
         VideoPixelFormat pixelFormat() const { return mPixelFormat; }
         uint64_t index() const { return mIndex; }
         int64_t timestamp() const { return mTimestamp; }
+        // Regions of interest for this frame.
+        const std::vector<RoiRect>& roi() const { return mRoi; }
+        void setRoi(std::vector<RoiRect> roi) { mRoi = std::move(roi); }
 
     private:
         const std::vector<int> mFds;
@@ -111,6 +120,7 @@ public:
         VideoPixelFormat mPixelFormat;
         uint64_t mIndex = 0;
         int64_t mTimestamp = 0;
+        std::vector<RoiRect> mRoi;
     };
 
     using FetchOutputBufferCB =

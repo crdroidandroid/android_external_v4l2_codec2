@@ -103,6 +103,8 @@ private:
     bool setCtrl(uint32_t id, int32_t value, bool required = false);
     // Number of buffers the device asks for on a queue (V4L2_CID_MIN_BUFFERS_FOR_*).
     size_t minBuffers(uint32_t ctrlId, size_t fallback);
+    // Set the regions of interest for the next frame queued.
+    bool setRoiRects(const std::vector<RoiRect>& rects);
 
     // Attempt to start the V4L2 device poller.
     bool startDevicePoll();
@@ -168,6 +170,8 @@ private:
     bool mStdRc = false;
     bool mH264 = false;
     bool mVp8 = false;
+    // Regions of interest are enabled on the device.
+    bool mRoi = false;
 
 
     // The V4L2 device and associated queues used to interact with the device.

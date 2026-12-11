@@ -50,6 +50,9 @@ constexpr uint32_t kVidcMatrixCoeffs = kVidcBase + 63;
 constexpr uint32_t kVidcImgGridSize = kVidcBase + 117;
 constexpr uint32_t kVidcCompressionQuality = kVidcBase + 118;
 constexpr uint32_t kVidcMaxHierCodingLayer = kVidcBase + 120;
+// Per-frame regions of interest: up to 16 x {left, top, width, height, qp delta} (U32 array).
+constexpr uint32_t kVidcRoiRects = kVidcBase + 200;
+constexpr size_t kMaxRoiRects = 16;
 // The driver's rate control modes: its CQ is not the upstream V4L2 value (2 is CBR_VFR here).
 constexpr int32_t kVidcRcVbr = 0;
 constexpr int32_t kVidcRcCbr = 1;
@@ -346,6 +349,37 @@ bool V4L2Encoder::setCtrl(uint32_t id, int32_t value, bool required) {
         ALOGW("Setting control %#x to %d failed (errno %d), ignored", id, value, errno);
     }
     return false;
+}
+
+bool V4L2Encoder::setRoiRects(const std::vector<RoiRect>& rects) {
+    std::vector<uint32_t> words;
+    const int32_t w = mVisibleSize.width, h = mVisibleSize.height;
+    for (const RoiRect& r : rects) {
+        if (words.size() / 5 >= kMaxRoiRects) break;
+        // Clamp to the frame; drop empty ones.
+        int32_t l = std::clamp(r.left, 0, w), t = std::clamp(r.top, 0, h);
+        int32_t rr = std::clamp(r.left + r.width, 0, w), b = std::clamp(r.top + r.height, 0, h);
+        if (rr <= l || b <= t) continue;
+        words.insert(words.end(), {static_cast<uint32_t>(l), static_cast<uint32_t>(t),
+                                   static_cast<uint32_t>(rr - l), static_cast<uint32_t>(b - t),
+                                   static_cast<uint32_t>(std::clamp(r.qpOffset, -31, 31))});
+    }
+    if (words.empty()) return true;
+    struct v4l2_ext_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = kVidcRoiRects;
+    ctrl.size = words.size() * sizeof(uint32_t);
+    ctrl.p_u32 = words.data();
+    struct v4l2_ext_controls ctrls;
+    memset(&ctrls, 0, sizeof(ctrls));
+    ctrls.which = V4L2_CTRL_WHICH_CUR_VAL;
+    ctrls.count = 1;
+    ctrls.controls = &ctrl;
+    if (mDevice->ioctl(VIDIOC_S_EXT_CTRLS, &ctrls) != 0) {
+        ALOGW("Setting %zu regions of interest failed (errno %d)", words.size() / 5, errno);
+        return false;
+    }
+    return true;
 }
 
 size_t V4L2Encoder::minBuffers(uint32_t ctrlId, size_t fallback) {
@@ -903,6 +937,12 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
     }
     if (c.vbvDelayMs > 0) setCtrl(V4L2_CID_MPEG_VIDEO_VBV_DELAY, static_cast<int32_t>(c.vbvDelayMs));
     if (c.gridSize > 0) setCtrl(kVidcImgGridSize, static_cast<int32_t>(c.gridSize));
+    // Regions of interest have to be enabled before streaming: one neutral rectangle does it.
+    mRoi = false;
+    if (c.roi && (h264 || hevc) && mDevice->isCtrlExposed(kVidcRoiRects)) {
+        mRoi = setRoiRects({{0, 0, 16, 16, 0}});
+        ALOGI("regions of interest %s", mRoi ? "on" : "unavailable");
+    }
     if (c.priority >= 0) setCtrl(kVidcPriority, c.priority);
     if (c.operatingRate > 0) {
         // Q16 frames per second.
@@ -993,6 +1033,9 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
             {.tv_sec = static_cast<time_t>(timestamp / ::base::Time::kMicrosecondsPerSecond),
              .tv_usec = static_cast<time_t>(timestamp % ::base::Time::kMicrosecondsPerSecond)});
     size_t bufferId = buffer->bufferId();
+
+    // Regions of interest apply to the next frame queued.
+    if (mRoi && !frame->roi().empty()) setRoiRects(frame->roi());
 
     // One plane: the picture starts |offset| bytes into the buffer (data_offset, which the
     // driver passes to the firmware) and the device reads sizeimage bytes from there.

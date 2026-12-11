@@ -693,6 +693,7 @@ bool EncodeComponent::encode(int fd, uint32_t offset, uint64_t index, int64_t ti
     auto frame = std::make_unique<VideoEncoder::InputFrame>(std::vector<int>{fd}, planes,
                                                             VideoPixelFormat::NV12, index,
                                                             timestamp);
+    frame->setRoi(mInterface->getRoiRects());
     return mEncoder->encode(std::move(frame));
 }
 

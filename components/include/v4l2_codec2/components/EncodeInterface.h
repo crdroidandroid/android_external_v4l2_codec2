@@ -122,6 +122,8 @@ public:
     VideoCodec getCodec() const { return mCodec; }
     // The whole static session configuration, as the client left it before start().
     EncoderConfig getEncoderConfig() const;
+    // The current regions of interest (C2_PARAMKEY_QP_OFFSET_RECTS).
+    std::vector<VideoEncoder::RoiRect> getRoiRects() const;
 
 protected:
     void Initialize(const C2String& name, const SupportedCapabilities& caps);
@@ -208,6 +210,7 @@ protected:
     std::shared_ptr<C2V4L2EncInitQpTuning> mInitQp;
     std::shared_ptr<C2V4L2EncVbvDelayTuning> mVbvDelay;
     std::shared_ptr<C2V4L2EncFrameQpTuning> mFrameQp;
+    std::shared_ptr<C2StreamQpOffsetRects::output> mQpOffsetRects;
 
     // Dynamic parameters
 

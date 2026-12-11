@@ -653,6 +653,16 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
                              .withFields({C2F(mFrameQp, value).inRange(0, kMaxQp)})
                              .withSetter(AcceptSetter<std::remove_reference_t<decltype(*mFrameQp)>>)
                              .build());
+        // Regions of interest, applied to every frame until reconfigured.
+        addParameter(DefineParam(mQpOffsetRects, C2_PARAMKEY_QP_OFFSET_RECTS)
+                             .withDefault(C2StreamQpOffsetRects::output::AllocShared(0, 0u))
+                             .withFields({C2F(mQpOffsetRects, m.values[0].qpOffset).inRange(-51, 51),
+                                          C2F(mQpOffsetRects, m.values[0].width).any(),
+                                          C2F(mQpOffsetRects, m.values[0].height).any(),
+                                          C2F(mQpOffsetRects, m.values[0].left).any(),
+                                          C2F(mQpOffsetRects, m.values[0].top).any()})
+                             .withSetter(AcceptSetter<C2StreamQpOffsetRects::output>)
+                             .build());
     }
     if (caps.codec == VideoCodec::H264) {
         addParameter(DefineParam(mEntropy, "qti-ext-enc-entropy-mode")
@@ -697,8 +707,22 @@ uint32_t EncodeInterface::getKeyFramePeriod() const {
     return static_cast<uint32_t>(std::max(std::min(std::round(period), double(UINT32_MAX)), 1.));
 }
 
+std::vector<VideoEncoder::RoiRect> EncodeInterface::getRoiRects() const {
+    std::vector<VideoEncoder::RoiRect> rects;
+    if (!mQpOffsetRects) return rects;
+    for (size_t i = 0; i < mQpOffsetRects->flexCount(); ++i) {
+        const C2QpOffsetRectStruct& r = mQpOffsetRects->m.values[i];
+        if (r.width == 0 || r.height == 0) continue;
+        rects.push_back({static_cast<int32_t>(r.left), static_cast<int32_t>(r.top),
+                         static_cast<int32_t>(r.width), static_cast<int32_t>(r.height),
+                         r.qpOffset});
+    }
+    return rects;
+}
+
 EncoderConfig EncodeInterface::getEncoderConfig() const {
     EncoderConfig c;
+    c.roi = mQpOffsetRects != nullptr;
     c.profile = mProfileLevel->profile;
     c.level = mProfileLevel->level;
     c.visibleSize = getInputVisibleSize();
