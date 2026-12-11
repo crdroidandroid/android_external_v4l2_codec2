@@ -25,6 +25,28 @@ using android::hardware::graphics::common::V1_0::BufferUsage;
 
 namespace android {
 
+// Field lists of the vendor parameter structs (declared in EncodeInterface.h).
+#define V4L2_ENC_FIELD(S, m, n) C2FieldDescriptor(&((S*)(nullptr))->m, n)
+const std::vector<C2FieldDescriptor> C2V4L2EncSliceStruct::FieldList() {
+    return {V4L2_ENC_FIELD(C2V4L2EncSliceStruct, spacing, "spacing")};
+}
+const std::vector<C2FieldDescriptor> C2V4L2EncLtrCountStruct::FieldList() {
+    return {V4L2_ENC_FIELD(C2V4L2EncLtrCountStruct, numLtrFrames, "num-ltr-frames")};
+}
+const std::vector<C2FieldDescriptor> C2V4L2EncLtrStruct::FieldList() {
+    return {V4L2_ENC_FIELD(C2V4L2EncLtrStruct, markFrame, "mark-frame"),
+            V4L2_ENC_FIELD(C2V4L2EncLtrStruct, useFrame, "use-frame")};
+}
+const std::vector<C2FieldDescriptor> C2V4L2EncInitQpStruct::FieldList() {
+    return {V4L2_ENC_FIELD(C2V4L2EncInitQpStruct, qpI, "qp-i"),
+            V4L2_ENC_FIELD(C2V4L2EncInitQpStruct, qpP, "qp-p"),
+            V4L2_ENC_FIELD(C2V4L2EncInitQpStruct, qpB, "qp-b"),
+            V4L2_ENC_FIELD(C2V4L2EncInitQpStruct, qpIEnable, "qp-i-enable"),
+            V4L2_ENC_FIELD(C2V4L2EncInitQpStruct, qpPEnable, "qp-p-enable"),
+            V4L2_ENC_FIELD(C2V4L2EncInitQpStruct, qpBEnable, "qp-b-enable")};
+}
+#undef V4L2_ENC_FIELD
+
 namespace {
 
 // Use basic linear block pool/allocator as default.
