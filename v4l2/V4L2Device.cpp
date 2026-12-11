@@ -24,6 +24,7 @@
 #include <utils/Trace.h>
 
 #include <algorithm>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -1582,6 +1583,23 @@ uint32_t V4L2Device::videoCodecToPixFmt(VideoCodec codec) {
     }
 }
 
+namespace {
+// msm_vidc private V4L2_CID_MPEG_VIDC_VIDEO_VP9_LEVEL (V4L2_CID_MPEG_MSM_VIDC_BASE + 67).
+constexpr uint32_t kV4L2CidVidcVp9Level = V4L2_CTRL_CLASS_MPEG | 0x2000 | 67;
+
+// enum v4l2_mpeg_vidc_video_vp9_level: 0 is unused, then 1, 1.1, 2 ... 6, 6.1.
+C2Config::level_t vidcVp9LevelToC2Level(uint32_t level) {
+    static constexpr C2Config::level_t kLevels[] = {
+            C2Config::LEVEL_UNUSED, C2Config::LEVEL_VP9_1,   C2Config::LEVEL_VP9_1_1,
+            C2Config::LEVEL_VP9_2,  C2Config::LEVEL_VP9_2_1, C2Config::LEVEL_VP9_3,
+            C2Config::LEVEL_VP9_3_1, C2Config::LEVEL_VP9_4,  C2Config::LEVEL_VP9_4_1,
+            C2Config::LEVEL_VP9_5,  C2Config::LEVEL_VP9_5_1, C2Config::LEVEL_VP9_6,
+            C2Config::LEVEL_VP9_6_1,
+    };
+    return level < std::size(kLevels) ? kLevels[level] : C2Config::LEVEL_UNUSED;
+}
+}  // namespace
+
 std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
     auto getSupportedLevels = [this](VideoCodec codec, std::vector<C2Config::level_t>* levels) {
         uint32_t queryId = 0;
@@ -1604,8 +1622,15 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
 
         v4l2_queryctrl queryCtrl = {};
         queryCtrl.id = queryId;
+        // msm_vidc has no standard VP9 level control: its levels are a private
+        // menu (V4L2_CID_MPEG_VIDC_VIDEO_VP9_LEVEL) in its own numbering.
+        bool vidcVp9 = false;
         if (ioctl(VIDIOC_QUERYCTRL, &queryCtrl) != 0) {
-            return false;
+            if (codec != VideoCodec::VP9) return false;
+            queryCtrl = {};
+            queryCtrl.id = kV4L2CidVidcVp9Level;
+            if (ioctl(VIDIOC_QUERYCTRL, &queryCtrl) != 0) return false;
+            vidcVp9 = true;
         }
         v4l2_querymenu queryMenu = {};
         queryMenu.id = queryCtrl.id;
@@ -1613,11 +1638,12 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
              static_cast<int>(queryMenu.index) <= queryCtrl.maximum; queryMenu.index++) {
             if (ioctl(VIDIOC_QUERYMENU, &queryMenu) == 0) {
                 const C2Config::level_t level =
-                        V4L2Device::v4L2LevelToC2Level(codec, queryMenu.index);
+                        vidcVp9 ? vidcVp9LevelToC2Level(queryMenu.index)
+                                : V4L2Device::v4L2LevelToC2Level(codec, queryMenu.index);
                 if (level != C2Config::LEVEL_UNUSED) levels->push_back(level);
             }
         }
-        return true;
+        return !levels->empty();
     };
 
     std::vector<C2Config::level_t> levels;
