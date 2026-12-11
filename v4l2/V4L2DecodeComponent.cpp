@@ -103,6 +103,8 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
     // A new decoder starts at the driver's default rate.
     mRateCount = 0;
     mFrameRate = 0;
+    const DecoderControls controls = mIntfImpl->getDecoderControls();
+    mThumbnailMode = controls.thumbnail;
     mDecoder = V4L2Decoder::Create(mDebugStreamId, *codec, inputBufferSize, minNumOutputBuffers,
                                    ::base::BindRepeating(&V4L2DecodeComponent::getVideoFramePool,
                                                          ::base::Unretained(this)),
@@ -111,7 +113,7 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
                                    ::base::BindRepeating(&V4L2DecodeComponent::reportError,
                                                          ::base::Unretained(this), C2_CORRUPTED),
                                    mDecoderTaskRunner, mIsSecure,
-                                   mIntfImpl->getDecoderControls(),
+                                   controls,
                                    ::base::BindRepeating(&V4L2DecodeComponent::canUseCompressedOutput,
                                                          ::base::Unretained(this)),
                                    &outOfResources);

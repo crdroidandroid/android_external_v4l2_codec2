@@ -17,7 +17,23 @@
 #include <v4l2_codec2/plugin_store/V4L2AllocatorId.h>
 
 namespace android {
+
+// Field list of the vendor parameter struct declared in DecodeInterface.h.
+const std::vector<C2FieldDescriptor> C2V4L2DecPictureOrderStruct::FieldList() {
+    return {C2FieldDescriptor(&((C2V4L2DecPictureOrderStruct*)(nullptr))->enable, "enable")};
+}
+
 namespace {
+
+C2R PictureOrderSetter(bool /* mayBlock */, C2InterfaceHelper::C2P<C2V4L2DecPictureOrderTuning>& me) {
+    return me.F(me.v.enable).validatePossible(me.v.enable);
+}
+
+C2R MaxPictureSizeSetter(bool /* mayBlock */,
+                         C2InterfaceHelper::C2P<C2StreamMaxPictureSizeTuning::output>& me) {
+    C2R res = me.F(me.v.width).validatePossible(me.v.width);
+    return res.plus(me.F(me.v.height).validatePossible(me.v.height));
+}
 
 // HDR dynamic metadata is opaque per-frame data; any value is fine.
 template <typename T>
@@ -152,8 +168,12 @@ C2R DecodeInterface::MergedColorAspectsPreferDefaultSetter(
 // static
 C2R DecodeInterface::MaxInputBufferSizeCalculator(
         bool /* mayBlock */, C2P<C2StreamMaxBufferSizeInfo::input>& me,
-        const C2P<C2StreamPictureSizeInfo::output>& size) {
-    size_t calculatedSize = calculateInputBufferSize(size.v.width * size.v.height);
+        const C2P<C2StreamPictureSizeInfo::output>& size,
+        const C2P<C2StreamMaxPictureSizeTuning::output>& maxSize) {
+    // Adaptive playback: room for the largest picture the client announced.
+    const uint32_t area = std::max(size.v.width * size.v.height,
+                                   maxSize.v.width * maxSize.v.height);
+    size_t calculatedSize = calculateInputBufferSize(area);
 
     if (me.v.value < calculatedSize) me.set().value = calculatedSize;
 
@@ -349,6 +369,49 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .withSetter(Setter<decltype(*mLowLatency)>::NonStrictValueWithNoDeps)
                          .build());
 
+    // QCOM decoder vendor parameters ("vendor.qti-ext-dec-*").
+    addParameter(DefineParam(mThumbnailMode, "qti-ext-dec-thumbnail-mode")
+                         .withDefault(new C2V4L2DecThumbnailModeTuning(0))
+                         .withFields({C2F(mThumbnailMode, value).inRange(0, 1)})
+                         .withSetter(Setter<decltype(*mThumbnailMode)>::StrictValueWithNoDeps)
+                         .build());
+    addParameter(DefineParam(mPictureOrder, "qti-ext-dec-picture-order")
+                         .withDefault(new C2V4L2DecPictureOrderTuning(0))
+                         .withFields({C2F(mPictureOrder, enable).inRange(0, 1)})
+                         .withSetter(PictureOrderSetter)
+                         .build());
+    addParameter(DefineParam(mForceNonUbwc, "qti-ext-dec-forceNonUBWC")
+                         .withDefault(new C2V4L2DecForceNonUbwcTuning(0))
+                         .withFields({C2F(mForceNonUbwc, value).inRange(0, 1)})
+                         .withSetter(Setter<decltype(*mForceNonUbwc)>::StrictValueWithNoDeps)
+                         .build());
+    addParameter(DefineParam(mHeifMode, "qti-ext-dec-heif-mode")
+                         .withDefault(new C2V4L2DecHeifModeTuning(0))
+                         .withFields({C2F(mHeifMode, value).inRange(0, 1)})
+                         .withSetter(Setter<decltype(*mHeifMode)>::StrictValueWithNoDeps)
+                         .build());
+    addParameter(DefineParam(mTimestampReorder, "qti-ext-dec-timestamp-reorder")
+                         .withDefault(new C2V4L2DecTimestampReorderTuning(1))
+                         .withFields({C2F(mTimestampReorder, value).inRange(0, 1)})
+                         .withSetter(Setter<decltype(*mTimestampReorder)>::StrictValueWithNoDeps)
+                         .build());
+    if (*mVideoCodec == VideoCodec::H264 || *mVideoCodec == VideoCodec::HEVC) {
+        addParameter(DefineParam(mNalLength, "qti-ext-dec-nal-length")
+                             .withDefault(new C2V4L2DecNalLengthTuning(0))
+                             .withFields({C2F(mNalLength, value).oneOf({0, 4})})
+                             .withSetter(Setter<decltype(*mNalLength)>::StrictValueWithNoDeps)
+                             .build());
+    }
+    // Adaptive playback: the largest picture the client will send.
+    addParameter(DefineParam(mMaxPictureSize, C2_PARAMKEY_MAX_PICTURE_SIZE)
+                         .withDefault(new C2StreamMaxPictureSizeTuning::output(0u, 0, 0))
+                         .withFields({
+                                 C2F(mMaxPictureSize, width).inRange(0, 8192, 2),
+                                 C2F(mMaxPictureSize, height).inRange(0, 8192, 2),
+                         })
+                         .withSetter(MaxPictureSizeSetter)
+                         .build());
+
     const uint32_t outputDelay = getOutputDelay(*mVideoCodec);
     C2R (*outputDelaySetter)(bool, C2P<C2PortDelayTuning::output>&,
                              const C2P<C2GlobalLowLatencyModeTuning>&) = nullptr;
@@ -424,7 +487,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
                             C2F(mMaxInputSize, value).any(),
                     })
                     .withSetter(InputSizeSetter)
-                    .calculatedAs(MaxInputBufferSizeCalculator, mSize)
+                    .calculatedAs(MaxInputBufferSizeCalculator, mSize, mMaxPictureSize)
                     .build());
 
     bool secureMode = name.find(".secure") != std::string::npos;
@@ -623,10 +686,25 @@ DecoderControls DecodeInterface::getDecoderControls() const {
     // Codec2 priority: 0 and above is realtime, below 0 best effort.
     controls.realtime = mPriority->value >= 0;
     controls.lowLatency = mLowLatency->value;
+    controls.timestampReorder = mTimestampReorder->value != 0;
+    controls.decodeOrder = mPictureOrder->enable != 0;
+    controls.thumbnail = mThumbnailMode->value != 0;
+    controls.heif = mHeifMode->value != 0;
+    controls.nalLength4 = mNalLength && mNalLength->value == 4;
     // A negative rate asks for the fastest clock (turbo); NaN counts as unset.
     const float rate = mOperatingRate->value;
     controls.operatingRate = (rate > 0.0f || rate < 0.0f) ? rate : 0.0f;
     return controls;
+}
+
+bool DecodeInterface::forceLinearOutput() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mForceNonUbwc->value != 0;
+}
+
+ui::Size DecodeInterface::getMaxPictureSize() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return ui::Size(mMaxPictureSize->width, mMaxPictureSize->height);
 }
 
 c2_status_t DecodeInterface::config(const std::vector<C2Param*>& params, c2_blocking_t mayBlock,

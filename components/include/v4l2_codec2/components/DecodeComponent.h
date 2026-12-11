@@ -134,6 +134,8 @@ protected:
 
     // Set to true when decoding the protected playback.
     bool mIsSecure = false;
+    // qti-ext-dec-thumbnail-mode: only sync frames come out.
+    bool mThumbnailMode = false;
     // The component state.
     std::atomic<ComponentState> mComponentState{ComponentState::STOPPED};
     // Whether we are currently draining the component. This is set when the component is processing

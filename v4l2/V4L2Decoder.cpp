@@ -6,6 +6,7 @@
 #define ATRACE_TAG ATRACE_TAG_VIDEO
 #define LOG_TAG "V4L2Decoder"
 
+#include <cutils/properties.h>
 #include <v4l2_codec2/v4l2/V4L2Decoder.h>
 
 #include <errno.h>
@@ -53,6 +54,20 @@ constexpr uint32_t kV4L2CidVidcOperatingRate = V4L2_CTRL_CLASS_MPEG | 0x2000 | 5
 // LOWLATENCY_HINT (BASE + 133): single-stage work mode, no batching.
 constexpr uint32_t kV4L2CidVidcLowLatencyMode = V4L2_CTRL_CLASS_MPEG | 0x2000 | 56;
 constexpr uint32_t kV4L2CidVidcLowLatencyHint = V4L2_CTRL_CLASS_MPEG | 0x2000 | 133;
+// More msm_vidc decoder controls (V4L2_CID_MPEG_MSM_VIDC_BASE + n).
+constexpr uint32_t kV4L2CidVidcStreamFormat = V4L2_CTRL_CLASS_MPEG | 0x2000 | 2;
+constexpr uint32_t kV4L2CidVidcDecodeOrder = V4L2_CTRL_CLASS_MPEG | 0x2000 | 3;
+constexpr uint32_t kV4L2CidVidcSyncFrameDecode = V4L2_CTRL_CLASS_MPEG | 0x2000 | 15;
+constexpr uint32_t kV4L2CidVidcConcealColor8Bit = V4L2_CTRL_CLASS_MPEG | 0x2000 | 109;
+constexpr uint32_t kV4L2CidVidcConcealColor10Bit = V4L2_CTRL_CLASS_MPEG | 0x2000 | 110;
+constexpr uint32_t kV4L2CidVidcHeifMode = V4L2_CTRL_CLASS_MPEG | 0x2000 | 134;
+constexpr uint32_t kV4L2CidVidcDisableTimestampReorder = V4L2_CTRL_CLASS_MPEG | 0x2000 | 136;
+// V4L2_MPEG_VIDC_VIDEO_NAL_FORMAT_FOUR_BYTE_LENGTH
+constexpr int32_t kVidcNalFormatFourByteLength = 4;
+// Concealed macroblocks are painted black, as on the QCOM decoders
+// (packed 0x0YYYUUVV-style conceal colors of the 8- and 10-bit pipes).
+constexpr int32_t kDefaultConcealColor8Bit = 0x08020010;
+constexpr int32_t kDefaultConcealColor10Bit = 0x20080040;
 // The control's minimum and default: msm_vidc never votes below 30 fps.
 constexpr int32_t kDefaultOperatingRateQ16 = 30 << 16;
 
@@ -243,6 +258,26 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     if (!controls.realtime) setVidcCtrl(kV4L2CidVidcPriority, 0, "priority");
     if (controls.operatingRate != 0.0f) applyOperatingRate(controls.operatingRate);
     if (controls.lowLatency) applyLowLatency(true);
+    setVidcCtrl(kV4L2CidVidcConcealColor8Bit,
+                property_get_int32("ro.vendor.v4l2_codec2.decoder.conceal_color_8bit",
+                                   kDefaultConcealColor8Bit),
+                "conceal color 8-bit");
+    setVidcCtrl(kV4L2CidVidcConcealColor10Bit,
+                property_get_int32("ro.vendor.v4l2_codec2.decoder.conceal_color_10bit",
+                                   kDefaultConcealColor10Bit),
+                "conceal color 10-bit");
+    if (controls.heif) setVidcCtrl(kV4L2CidVidcHeifMode, 1, "HEIF mode");
+    if (controls.nalLength4) {
+        setVidcCtrl(kV4L2CidVidcStreamFormat, kVidcNalFormatFourByteLength, "NAL length format");
+    }
+    // Thumbnails decode the sync frames only, in decode order.
+    if (controls.decodeOrder || controls.thumbnail) {
+        setVidcCtrl(kV4L2CidVidcDecodeOrder, 1, "decode order");
+        setVidcCtrl(kV4L2CidVidcDisableTimestampReorder, 1, "timestamp reorder off");
+    } else if (!controls.timestampReorder) {
+        setVidcCtrl(kV4L2CidVidcDisableTimestampReorder, 1, "timestamp reorder off");
+    }
+    if (controls.thumbnail) setVidcCtrl(kV4L2CidVidcSyncFrameDecode, 1, "sync frame decode");
     mControls = controls;
 
     if (!tryV4L2DecoderCmd(false)) {
@@ -1382,7 +1417,18 @@ void V4L2Decoder::setControls(const DecoderControls& controls) {
         applyOperatingRate(controls.operatingRate);
     }
     if (controls.lowLatency != mControls.lowLatency) applyLowLatency(controls.lowLatency);
+    if (controls.timestampReorder != mControls.timestampReorder && !mControls.decodeOrder &&
+        !mControls.thumbnail) {
+        setVidcCtrl(kV4L2CidVidcDisableTimestampReorder, controls.timestampReorder ? 0 : 1,
+                    "timestamp reorder");
+    }
+    // The other controls only take effect at the start of a session.
+    const DecoderControls applied = mControls;
     mControls = controls;
+    mControls.decodeOrder = applied.decodeOrder;
+    mControls.thumbnail = applied.thumbnail;
+    mControls.heif = applied.heif;
+    mControls.nalLength4 = applied.nalLength4;
 }
 
 }  // namespace android

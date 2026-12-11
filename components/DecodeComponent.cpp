@@ -332,7 +332,7 @@ bool DecodeComponent::canUseCompressedOutput() {
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
     static const bool kEnabled =
             property_get_bool("ro.vendor.v4l2_codec2.decoder.ubwc", true);
-    if (!kEnabled) return false;
+    if (!kEnabled || mIntfImpl->forceLinearOutput()) return false;
     // A client that reads the frames (ByteBuffer mode, ImageReader for YUV)
     // configures a YUV color format; a plain Surface gets the opaque one.
     if (mIntfImpl->getPixelFormat() != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED) return false;
@@ -942,8 +942,10 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     work->worklets.front()->output.buffers.emplace_back(std::move(buffer));
 
     // Check no-show frame by timestamps for VP8/VP9 cases before reporting the current work.
+    // In thumbnail mode the driver decodes the sync frames only; the works of
+    // the frames it skips are finished the same way.
     if (mIntfImpl->getVideoCodec() == VideoCodec::VP8 ||
-        mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
+        mIntfImpl->getVideoCodec() == VideoCodec::VP9 || mThumbnailMode) {
         detectNoShowFrameWorksAndReportIfFinished(work->input.ordinal);
     }
 

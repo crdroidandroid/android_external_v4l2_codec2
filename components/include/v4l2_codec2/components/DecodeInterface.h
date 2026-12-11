@@ -18,6 +18,37 @@
 
 namespace android {
 
+// Decoder vendor parameters, with the names and fields of the QCOM Codec2
+// decoders so that apps tuned for them work unchanged.
+enum V4L2DecVendorParamIndex : uint32_t {
+    kParamIndexV4L2DecThumbnailMode = C2Param::TYPE_INDEX_VENDOR_START + 0x1100,
+    kParamIndexV4L2DecPictureOrder = C2Param::TYPE_INDEX_VENDOR_START + 0x1101,
+    kParamIndexV4L2DecForceNonUbwc = C2Param::TYPE_INDEX_VENDOR_START + 0x1107,
+    kParamIndexV4L2DecHeifMode = C2Param::TYPE_INDEX_VENDOR_START + 0x1108,
+    kParamIndexV4L2DecTimestampReorder = C2Param::TYPE_INDEX_VENDOR_START + 0x110A,
+    kParamIndexV4L2DecNalLength = C2Param::TYPE_INDEX_VENDOR_START + 0x1129,
+};
+
+struct C2V4L2DecPictureOrderStruct {
+    int32_t enable;
+    C2V4L2DecPictureOrderStruct(int32_t enable_ = 0) : enable(enable_) {}
+    DEFINE_AND_DESCRIBE_C2STRUCT(V4L2DecPictureOrder)
+    C2FIELD(enable, "enable")
+};
+
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecThumbnailMode>
+        C2V4L2DecThumbnailModeTuning;
+typedef C2GlobalParam<C2Tuning, C2V4L2DecPictureOrderStruct, kParamIndexV4L2DecPictureOrder>
+        C2V4L2DecPictureOrderTuning;
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecForceNonUbwc>
+        C2V4L2DecForceNonUbwcTuning;
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecHeifMode>
+        C2V4L2DecHeifModeTuning;
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecTimestampReorder>
+        C2V4L2DecTimestampReorderTuning;
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecNalLength>
+        C2V4L2DecNalLengthTuning;
+
 class DecodeInterface : public C2InterfaceHelper {
 public:
     DecodeInterface(const std::string& name, const std::shared_ptr<C2ReflectorHelper>& helper,
@@ -34,6 +65,10 @@ public:
     std::optional<VideoCodec> getVideoCodec() const { return mVideoCodec; }
     // Session controls currently configured by the client.
     DecoderControls getDecoderControls() const;
+    // qti-ext-dec-forceNonUBWC: the client wants linear frames.
+    bool forceLinearOutput() const;
+    // Largest picture the client will feed (adaptive playback), or empty.
+    ui::Size getMaxPictureSize() const;
 
     static uint32_t getOutputDelay(VideoCodec codec);
 
@@ -62,7 +97,8 @@ private:
     static C2R InputSizeSetter(bool mayBlock, C2P<C2StreamMaxBufferSizeInfo::input>& inputSize);
     static C2R MaxInputBufferSizeCalculator(bool mayBlock,
                                             C2P<C2StreamMaxBufferSizeInfo::input>& me,
-                                            const C2P<C2StreamPictureSizeInfo::output>& size);
+                                            const C2P<C2StreamPictureSizeInfo::output>& size,
+                                            const C2P<C2StreamMaxPictureSizeTuning::output>& maxSize);
 
     template <typename T>
     static C2R DefaultColorAspectsSetter(bool mayBlock, C2P<T>& def);
@@ -140,6 +176,13 @@ private:
     std::shared_ptr<C2RealTimePriorityTuning> mPriority;
     // Low-latency mode (KEY_LOW_LATENCY); also drops the output delay to 0.
     std::shared_ptr<C2GlobalLowLatencyModeTuning> mLowLatency;
+    std::shared_ptr<C2StreamMaxPictureSizeTuning::output> mMaxPictureSize;
+    std::shared_ptr<C2V4L2DecThumbnailModeTuning> mThumbnailMode;
+    std::shared_ptr<C2V4L2DecPictureOrderTuning> mPictureOrder;
+    std::shared_ptr<C2V4L2DecForceNonUbwcTuning> mForceNonUbwc;
+    std::shared_ptr<C2V4L2DecHeifModeTuning> mHeifMode;
+    std::shared_ptr<C2V4L2DecTimestampReorderTuning> mTimestampReorder;
+    std::shared_ptr<C2V4L2DecNalLengthTuning> mNalLength;
 
     // HDR10+ (SMPTE ST 2094-40) metadata: per frame, from the client on input
     // (VP9 in WebM carries it in the container) and on output. Declaring the

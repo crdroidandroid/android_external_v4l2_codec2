@@ -28,10 +28,26 @@ struct DecoderControls {
     // Low-latency decoding (KEY_LOW_LATENCY): output each frame as soon as it
     // is decoded.
     bool lowLatency = false;
+    // Keep the presentation timestamps in the order the frames come out
+    // (qti-ext-dec-timestamp-reorder); false sends them in decode order.
+    bool timestampReorder = true;
+
+    // Set once at the start of a session:
+    // Output frames in decode order (qti-ext-dec-picture-order).
+    bool decodeOrder = false;
+    // Decode sync frames only, for thumbnails (qti-ext-dec-thumbnail-mode).
+    bool thumbnail = false;
+    // HEIF image tiles (qti-ext-dec-heif-mode).
+    bool heif = false;
+    // AVC/HEVC input with 4-byte NAL lengths instead of start codes
+    // (qti-ext-dec-nal-length = 4).
+    bool nalLength4 = false;
 
     bool operator==(const DecoderControls& o) const {
         return realtime == o.realtime && operatingRate == o.operatingRate &&
-               lowLatency == o.lowLatency;
+               lowLatency == o.lowLatency && timestampReorder == o.timestampReorder &&
+               decodeOrder == o.decodeOrder && thumbnail == o.thumbnail && heif == o.heif &&
+               nalLength4 == o.nalLength4;
     }
     bool operator!=(const DecoderControls& o) const { return !(*this == o); }
 };
