@@ -14,6 +14,7 @@
 
 #include <v4l2_codec2/common/Common.h>
 #include <v4l2_codec2/common/VideoTypes.h>
+#include <v4l2_codec2/components/VideoDecoder.h>
 
 namespace android {
 
@@ -31,6 +32,8 @@ public:
     // Output pixel format the client asked for (flexible 8-bit, P010 or a Surface).
     uint32_t getPixelFormat() const { return mPixelFormat->value; }
     std::optional<VideoCodec> getVideoCodec() const { return mVideoCodec; }
+    // Session controls currently configured by the client.
+    DecoderControls getDecoderControls() const;
 
     static uint32_t getOutputDelay(VideoCodec codec);
 
@@ -108,6 +111,10 @@ private:
     // stream, configured by the client from the container. CCodec copies it onto every output
     // buffer, and declaring it is what makes the framework list the HDR10 profiles.
     std::shared_ptr<C2StreamHdrStaticInfo::output> mHdrStaticInfo;
+
+    // Client operating rate (KEY_OPERATING_RATE) and realtime priority (KEY_PRIORITY).
+    std::shared_ptr<C2OperatingRateTuning> mOperatingRate;
+    std::shared_ptr<C2RealTimePriorityTuning> mPriority;
 
     c2_status_t mInitStatus;
     std::optional<VideoCodec> mVideoCodec;

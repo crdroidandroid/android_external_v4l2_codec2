@@ -43,13 +43,14 @@ public:
             uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
             const size_t minNumOutputBuffers, GetPoolCB getPoolCB, OutputCB outputCb,
             ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
-            bool* outOfResources = nullptr);
+            const DecoderControls& controls, bool* outOfResources = nullptr);
     ~V4L2Decoder() override;
 
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
     void drain(DecodeCB drainCb) override;
     void flush() override;
     void setFrameRate(uint32_t fps) override;
+    void setControls(const DecoderControls& controls) override;
 
 private:
     static constexpr size_t kNumInputBuffers = 16;
@@ -75,7 +76,10 @@ private:
     V4L2Decoder(uint32_t debugStreamId, scoped_refptr<::base::SequencedTaskRunner> taskRunner);
     bool start(const VideoCodec& codec, const size_t inputBufferSize,
                const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-               ErrorCB errorCb, bool isSecure);
+               ErrorCB errorCb, bool isSecure, const DecoderControls& controls);
+    // S_CTRL of a msm_vidc private control; logs and returns false on failure.
+    bool setVidcCtrl(uint32_t id, int32_t value, const char* name);
+    void applyOperatingRate(float fps);
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
 
     // Sets minimal resolution and allocates minimal amount of output buffers for
@@ -131,6 +135,8 @@ private:
     bool mIsSecure;
     // start() failed because the driver has no room for another session.
     bool mOutOfResources = false;
+    // Session controls last given to the driver.
+    DecoderControls mControls;
     VideoCodec mCodec;
 
     // Tracks the last DMA buffer ID which was used for a given V4L2 input

@@ -329,6 +329,19 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .withConstValue(new C2PipelineDelayTuning(3))
                          .build());
 
+    // Clock scaling hints. 0 means the client gave no operating rate; the
+    // decoder then clocks for the frame rate it measures from the timestamps.
+    addParameter(DefineParam(mOperatingRate, C2_PARAMKEY_OPERATING_RATE)
+                         .withDefault(new C2OperatingRateTuning(0.0f))
+                         .withFields({C2F(mOperatingRate, value).any()})
+                         .withSetter(Setter<decltype(*mOperatingRate)>::NonStrictValueWithNoDeps)
+                         .build());
+    addParameter(DefineParam(mPriority, C2_PARAMKEY_PRIORITY)
+                         .withDefault(new C2RealTimePriorityTuning(0))
+                         .withFields({C2F(mPriority, value).any()})
+                         .withSetter(Setter<decltype(*mPriority)>::NonStrictValueWithNoDeps)
+                         .build());
+
     addParameter(DefineParam(mInputMediaType, C2_PARAMKEY_INPUT_MEDIA_TYPE)
                          .withConstValue(AllocSharedString<C2PortMediaTypeSetting::input>(
                                  inputMime.c_str()))
@@ -499,6 +512,17 @@ DecodeInterface::DecodeInterface(const std::string& name,
                                          mCodedColorAspects)
                              .build());
     }
+}
+
+DecoderControls DecodeInterface::getDecoderControls() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    DecoderControls controls;
+    // Codec2 priority: 0 and above is realtime, below 0 best effort.
+    controls.realtime = mPriority->value >= 0;
+    // A negative rate asks for the fastest clock (turbo); NaN counts as unset.
+    const float rate = mOperatingRate->value;
+    controls.operatingRate = (rate > 0.0f || rate < 0.0f) ? rate : 0.0f;
+    return controls;
 }
 
 size_t DecodeInterface::getInputBufferSize() const {

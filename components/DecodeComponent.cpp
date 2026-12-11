@@ -492,6 +492,9 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     }
 
     updateFrameRate(work->input.ordinal.timestamp.peeku());
+    // Clients change priority and operating rate with setParameters(), which
+    // configures the interface directly: pick up the changes per frame.
+    mDecoder->setControls(mIntfImpl->getDecoderControls());
     processWorkBuffer(bitstreamId, linearBlock);
 }
 

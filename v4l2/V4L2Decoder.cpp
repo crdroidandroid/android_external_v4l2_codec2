@@ -43,6 +43,27 @@ bool isOutOfResources(int err) {
 // msm_vidc private control V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE (V4L2_CID_MPEG_MSM_VIDC_BASE + 119),
 // in Q16. msm_vidc sizes the core clock from it and assumes 30 fps until told.
 constexpr uint32_t kV4L2CidVidcFrameRate = V4L2_CTRL_CLASS_MPEG | 0x2000 | 119;
+// msm_vidc private V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY (BASE + 52): 1 = realtime
+// session (counted in admission control), 0 = best effort.
+constexpr uint32_t kV4L2CidVidcPriority = V4L2_CTRL_CLASS_MPEG | 0x2000 | 52;
+// msm_vidc private V4L2_CID_MPEG_VIDC_VIDEO_OPERATING_RATE (BASE + 53), Q16 fps.
+// The clock is voted for max(frame rate, operating rate); INT_MAX means turbo.
+constexpr uint32_t kV4L2CidVidcOperatingRate = V4L2_CTRL_CLASS_MPEG | 0x2000 | 53;
+// The control's minimum and default: msm_vidc never votes below 30 fps.
+constexpr int32_t kDefaultOperatingRateQ16 = 30 << 16;
+
+// Q16 operating rate for msm_vidc. A negative rate, rates the 16.16 format
+// cannot hold, and Short.MAX_VALUE (what apps pass for "as fast as possible")
+// mean turbo, as with the QCOM codecs.
+int32_t operatingRateToQ16(float fps) {
+    constexpr float kTurboFps = 32767.0f;
+    if (fps < 0.0f) return INT32_MAX;
+    if (!(fps > 0.0f)) return kDefaultOperatingRateQ16;
+    if (fps >= kTurboFps) return INT32_MAX;
+    const double q16 = static_cast<double>(fps) * 65536.0;
+    if (q16 >= static_cast<double>(INT32_MAX)) return INT32_MAX;
+    return std::max(static_cast<int32_t>(q16), kDefaultOperatingRateQ16);
+}
 
 // Extra buffers for transmitting in the whole video pipeline.
 constexpr size_t kNumExtraOutputBuffers = 4;
@@ -87,11 +108,11 @@ std::unique_ptr<VideoDecoder> V4L2Decoder::Create(
         uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb,
         scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
-        bool* outOfResources) {
+        const DecoderControls& controls, bool* outOfResources) {
     std::unique_ptr<V4L2Decoder> decoder =
             ::base::WrapUnique<V4L2Decoder>(new V4L2Decoder(debugStreamId, taskRunner));
     if (!decoder->start(codec, inputBufferSize, minNumOutputBuffers, std::move(getPoolCb),
-                        std::move(outputCb), std::move(errorCb), isSecure)) {
+                        std::move(outputCb), std::move(errorCb), isSecure, controls)) {
         if (outOfResources) *outOfResources = decoder->mOutOfResources;
         return nullptr;
     }
@@ -134,7 +155,7 @@ V4L2Decoder::~V4L2Decoder() {
 
 bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
                         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-                        ErrorCB errorCb, bool isSecure) {
+                        ErrorCB errorCb, bool isSecure, const DecoderControls& controls) {
     ATRACE_CALL();
     ALOGV("%s(codec=%s, inputBufferSize=%zu, minNumOutputBuffers=%zu)", __func__,
           VideoCodecToString(codec), inputBufferSize, minNumOutputBuffers);
@@ -182,6 +203,12 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
             return false;
         }
     }
+
+    // Session controls go in before the formats: msm_vidc checks the load of
+    // realtime sessions when the bitstream format is set.
+    if (!controls.realtime) setVidcCtrl(kV4L2CidVidcPriority, 0, "priority");
+    if (controls.operatingRate != 0.0f) applyOperatingRate(controls.operatingRate);
+    mControls = controls;
 
     if (!tryV4L2DecoderCmd(false)) {
         ALOGE("Device does not support flushing (V4L2_DEC_CMD_STOP)");
@@ -1246,6 +1273,37 @@ void V4L2Decoder::setFrameRate(uint32_t fps) {
         return;
     }
     ALOGI("Frame rate set to %u", fps);
+}
+
+bool V4L2Decoder::setVidcCtrl(uint32_t id, int32_t value, const char* name) {
+    struct v4l2_control ctrl = {.id = id, .value = value};
+    if (mDevice->ioctl(VIDIOC_S_CTRL, &ctrl) != 0) {
+        ALOGW("Failed to set %s %d (VIDIOC_S_CTRL %#x): errno %d", name, value, id, errno);
+        return false;
+    }
+    ALOGV("Set %s %d", name, value);
+    return true;
+}
+
+void V4L2Decoder::applyOperatingRate(float fps) {
+    const int32_t q16 = operatingRateToQ16(fps);
+    if (setVidcCtrl(kV4L2CidVidcOperatingRate, q16, "operating rate")) {
+        ALOGI("Operating rate %.1f fps%s", fps, q16 == INT32_MAX ? " (turbo)" : "");
+    }
+}
+
+void V4L2Decoder::setControls(const DecoderControls& controls) {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+    if (controls == mControls || mState == State::Error) return;
+
+    if (controls.realtime != mControls.realtime) {
+        setVidcCtrl(kV4L2CidVidcPriority, controls.realtime ? 1 : 0, "priority");
+    }
+    if (controls.operatingRate != mControls.operatingRate) {
+        // Going back to no rate restores the driver default (and leaves turbo).
+        applyOperatingRate(controls.operatingRate);
+    }
+    mControls = controls;
 }
 
 }  // namespace android

@@ -17,6 +17,21 @@
 
 namespace android {
 
+// Session controls the client can set through the component interface. The
+// decoder applies them when it opens the session and again when they change.
+struct DecoderControls {
+    // Codec2 priority 0 (and positive) is realtime; negative is best effort.
+    bool realtime = true;
+    // Client operating rate in frames per second; 0 when the client set none,
+    // negative for "as fast as possible".
+    float operatingRate = 0.0f;
+
+    bool operator==(const DecoderControls& o) const {
+        return realtime == o.realtime && operatingRate == o.operatingRate;
+    }
+    bool operator!=(const DecoderControls& o) const { return !(*this == o); }
+};
+
 class VideoDecoder {
 public:
     enum class DecodeStatus {
@@ -39,6 +54,8 @@ public:
     virtual void flush() = 0;
     // Tells the decoder the stream's frame rate, so it can clock for it.
     virtual void setFrameRate(uint32_t /*fps*/) {}
+    // Applies changed session controls (priority, operating rate, ...).
+    virtual void setControls(const DecoderControls& /*controls*/) {}
 };
 
 }  // namespace android
