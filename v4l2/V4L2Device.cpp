@@ -63,6 +63,9 @@ bool isValidPixFmtForCodec(VideoCodec codec, uint32_t pixFmt) {
     case V4L2_PIX_FMT_AV1_FRAME:
         return codec == VideoCodec::AV1;
         break;
+    case V4L2_PIX_FMT_MPEG2:
+        return codec == VideoCodec::MPEG2;
+        break;
     default:
         ALOGE("Unhandled pixelformat %s", fourccToString(pixFmt).c_str());
         return false;
@@ -1580,12 +1583,35 @@ uint32_t V4L2Device::videoCodecToPixFmt(VideoCodec codec) {
         return V4L2_PIX_FMT_HEVC;
     case VideoCodec::AV1:
         return V4L2_PIX_FMT_AV1;
+    case VideoCodec::MPEG2:
+        return V4L2_PIX_FMT_MPEG2;
     }
 }
 
 namespace {
 // msm_vidc private V4L2_CID_MPEG_VIDC_VIDEO_VP9_LEVEL (V4L2_CID_MPEG_MSM_VIDC_BASE + 67).
 constexpr uint32_t kV4L2CidVidcVp9Level = V4L2_CTRL_CLASS_MPEG | 0x2000 | 67;
+
+// msm_vidc private MPEG-2 menus (V4L2_CID_MPEG_MSM_VIDC_BASE + 23 / 24); the
+// standard MPEG-2 controls are not on the node.
+constexpr uint32_t kV4L2CidVidcMpeg2Level = V4L2_CTRL_CLASS_MPEG | 0x2000 | 23;
+constexpr uint32_t kV4L2CidVidcMpeg2Profile = V4L2_CTRL_CLASS_MPEG | 0x2000 | 24;
+
+// enum v4l2_mpeg_vidc_video_mpeg2_level: low, main, high 1440, high.
+C2Config::level_t vidcMpeg2LevelToC2Level(uint32_t level) {
+    static constexpr C2Config::level_t kLevels[] = {
+            C2Config::LEVEL_MP2V_LOW, C2Config::LEVEL_MP2V_MAIN, C2Config::LEVEL_MP2V_HIGH_1440,
+            C2Config::LEVEL_MP2V_HIGH};
+    return level < std::size(kLevels) ? kLevels[level] : C2Config::LEVEL_UNUSED;
+}
+
+// enum v4l2_mpeg_vidc_video_mpeg2_profile: simple, main, high.
+C2Config::profile_t vidcMpeg2ProfileToC2Profile(uint32_t profile) {
+    static constexpr C2Config::profile_t kProfiles[] = {
+            C2Config::PROFILE_MP2V_SIMPLE, C2Config::PROFILE_MP2V_MAIN,
+            C2Config::PROFILE_MP2V_HIGH};
+    return profile < std::size(kProfiles) ? kProfiles[profile] : C2Config::PROFILE_UNUSED;
+}
 
 // enum v4l2_mpeg_vidc_video_vp9_level: 0 is unused, then 1, 1.1, 2 ... 6, 6.1.
 C2Config::level_t vidcVp9LevelToC2Level(uint32_t level) {
@@ -1616,6 +1642,9 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
         case VideoCodec::AV1:
             queryId = V4L2_CID_MPEG_VIDEO_AV1_LEVEL;
             break;
+        case VideoCodec::MPEG2:
+            queryId = kV4L2CidVidcMpeg2Level;
+            break;
         default:
             return false;
         }
@@ -1639,6 +1668,8 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
             if (ioctl(VIDIOC_QUERYMENU, &queryMenu) == 0) {
                 const C2Config::level_t level =
                         vidcVp9 ? vidcVp9LevelToC2Level(queryMenu.index)
+                        : codec == VideoCodec::MPEG2
+                                ? vidcMpeg2LevelToC2Level(queryMenu.index)
                                 : V4L2Device::v4L2LevelToC2Level(codec, queryMenu.index);
                 if (level != C2Config::LEVEL_UNUSED) levels->push_back(level);
             }
@@ -1705,6 +1736,13 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
                       C2Config::LEVEL_AV1_7_1, C2Config::LEVEL_AV1_7_2, C2Config::LEVEL_AV1_7_3};
         }
         break;
+    case V4L2_PIX_FMT_MPEG2:
+        if (!getSupportedLevels(VideoCodec::MPEG2, &levels)) {
+            ALOGW("Driver doesn't support QUERY MPEG2 levels, use default values");
+            levels = {C2Config::LEVEL_MP2V_LOW, C2Config::LEVEL_MP2V_MAIN,
+                      C2Config::LEVEL_MP2V_HIGH_1440};
+        }
+        break;
     default:
         ALOGE("Unhandled pixelformat %s", fourccToString(pixFmt).c_str());
         return {};
@@ -1735,6 +1773,9 @@ std::vector<C2Config::profile_t> V4L2Device::queryC2Profiles(uint32_t pixFmt) {
         case VideoCodec::AV1:
             queryId = V4L2_CID_MPEG_VIDEO_AV1_PROFILE;
             break;
+        case VideoCodec::MPEG2:
+            queryId = kV4L2CidVidcMpeg2Profile;
+            break;
         default:
             return false;
         }
@@ -1750,7 +1791,9 @@ std::vector<C2Config::profile_t> V4L2Device::queryC2Profiles(uint32_t pixFmt) {
              static_cast<int>(queryMenu.index) <= queryCtrl.maximum; queryMenu.index++) {
             if (ioctl(VIDIOC_QUERYMENU, &queryMenu) == 0) {
                 const C2Config::profile_t profile =
-                        V4L2Device::v4L2ProfileToC2Profile(codec, queryMenu.index);
+                        codec == VideoCodec::MPEG2
+                                ? vidcMpeg2ProfileToC2Profile(queryMenu.index)
+                                : V4L2Device::v4L2ProfileToC2Profile(codec, queryMenu.index);
                 if (profile != C2Config::PROFILE_UNUSED) profiles->push_back(profile);
             }
         }
@@ -1801,6 +1844,12 @@ std::vector<C2Config::profile_t> V4L2Device::queryC2Profiles(uint32_t pixFmt) {
         if (!getSupportedProfiles(VideoCodec::AV1, &profiles)) {
             ALOGW("Driver doesn't support QUERY AV1 profiles, use default values, Profile0");
             profiles = {C2Config::PROFILE_AV1_0};
+        }
+        break;
+    case V4L2_PIX_FMT_MPEG2:
+        if (!getSupportedProfiles(VideoCodec::MPEG2, &profiles)) {
+            ALOGW("Driver doesn't support QUERY MPEG2 profiles, use default values");
+            profiles = {C2Config::PROFILE_MP2V_SIMPLE, C2Config::PROFILE_MP2V_MAIN};
         }
         break;
     default:

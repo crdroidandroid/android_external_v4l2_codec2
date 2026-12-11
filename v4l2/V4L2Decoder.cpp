@@ -141,6 +141,16 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
     case VideoCodec::AV1:
         // This is not easily checked and is not breaking to ignore
         break;
+    case VideoCodec::MPEG2: {
+        // A sequence header (00 00 01 B3) starts a new stream configuration.
+        const size_t size = view.capacity();
+        for (size_t i = 0; i + 3 < size; ++i) {
+            if (pos[i] == 0 && pos[i + 1] == 0 && pos[i + 2] == 1 && pos[i + 3] == 0xB3) {
+                return true;
+            }
+        }
+        break;
+    }
     }
 
     return false;
