@@ -57,6 +57,64 @@ std::optional<Rect> parseH264PictureCrop(const C2ConstLinearBlock& input) {
     return Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height);
 }
 
+// Reads the color config of a VP9 key frame's uncompressed header (VP9
+// bitstream spec 6.2): only the matrix (color_space) and the range are coded.
+bool parseVp9ColorAspects(const C2ConstLinearBlock& input,
+                          C2StreamColorAspectsInfo::input* codedAspects) {
+    C2ReadView view = input.map().get();
+    if (view.error() != C2_OK || view.capacity() < 4) return false;
+    const uint8_t* data = view.data();
+    const size_t size = view.capacity();
+    size_t bit = 0;
+    auto read = [&](int n) -> int {
+        int v = 0;
+        for (int i = 0; i < n; ++i, ++bit) {
+            if (bit / 8 >= size) return -1;
+            v = (v << 1) | ((data[bit / 8] >> (7 - bit % 8)) & 1);
+        }
+        return v;
+    };
+    if (read(2) != 2) return false;  // frame_marker
+    const int profileLow = read(1);
+    const int profile = (read(1) << 1) | profileLow;
+    if (profile == 3) read(1);
+    if (read(1) != 0) return false;  // show_existing_frame
+    if (read(1) != 0) return false;  // frame_type: only key frames
+    read(2);                         // show_frame, error_resilient_mode
+    if (read(8) != 0x49 || read(8) != 0x83 || read(8) != 0x42) return false;
+    if (profile >= 2) read(1);  // ten_or_twelve_bit
+    const int colorSpace = read(3);
+    if (colorSpace < 0) return false;
+    constexpr int kCsRgb = 7;
+    const int colorRange = colorSpace == kCsRgb ? 1 : read(1);
+    if (colorRange < 0) return false;
+
+    C2Color::matrix_t matrix = C2Color::MATRIX_UNSPECIFIED;
+    switch (colorSpace) {
+    case 1:  // CS_BT_601
+    case 3:  // CS_SMPTE_170
+        matrix = C2Color::MATRIX_BT601;
+        break;
+    case 2:  // CS_BT_709
+        matrix = C2Color::MATRIX_BT709;
+        break;
+    case 4:  // CS_SMPTE_240
+        matrix = C2Color::MATRIX_240M;
+        break;
+    case 5:  // CS_BT_2020
+        matrix = C2Color::MATRIX_BT2020;
+        break;
+    default:  // CS_UNKNOWN, reserved, RGB
+        break;
+    }
+    codedAspects->range = colorRange ? C2Color::RANGE_FULL : C2Color::RANGE_LIMITED;
+    codedAspects->primaries = C2Color::PRIMARIES_UNSPECIFIED;
+    codedAspects->transfer = C2Color::TRANSFER_UNSPECIFIED;
+    codedAspects->matrix = matrix;
+    ALOGV("VP9 color config: color_space %d range %d", colorSpace, colorRange);
+    return true;
+}
+
 bool parseCodedColorAspects(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec,
                             C2StreamColorAspectsInfo::input* codedAspects) {
     C2ReadView view = input.map().get();
@@ -103,6 +161,50 @@ bool parseCodedColorAspects(const C2ConstLinearBlock& input, std::optional<Video
     }
 
     return true;
+}
+
+bool hdrStaticEqual(const C2HdrStaticMetadataStruct& a, const C2HdrStaticMetadataStruct& b) {
+    const auto& m = a.mastering;
+    const auto& n = b.mastering;
+    return m.red.x == n.red.x && m.red.y == n.red.y && m.green.x == n.green.x &&
+           m.green.y == n.green.y && m.blue.x == n.blue.x && m.blue.y == n.blue.y &&
+           m.white.x == n.white.x && m.white.y == n.white.y &&
+           m.maxLuminance == n.maxLuminance && m.minLuminance == n.minLuminance &&
+           a.maxCll == b.maxCll && a.maxFall == b.maxFall;
+}
+
+// Overlays the values a mastering display / light level SEI carries on |info|.
+// As with the QCOM decoders, the stream wins over the container field by field,
+// and a zero in the stream keeps the value it had.
+void mergeHdrSei(const HEVCNalParser::HdrSei& sei, C2HdrStaticMetadataStruct* info) {
+    auto pick = [](float coded, float* value) {
+        if (coded != 0.0f) *value = coded;
+    };
+    if (sei.hasMasteringDisplay) {
+        // HEVC (D.3.28) lists the primaries as green, blue, red. Take them in
+        // that order as the QCOM decoders and CTS do, even when a stream put
+        // them in another order.
+        constexpr int green = 0;
+        constexpr int blue = 1;
+        constexpr int red = 2;
+        constexpr float kChromaUnit = 0.00002f;
+        constexpr float kLuminanceUnit = 0.0001f;
+        auto& m = info->mastering;
+        pick(sei.primariesX[red] * kChromaUnit, &m.red.x);
+        pick(sei.primariesY[red] * kChromaUnit, &m.red.y);
+        pick(sei.primariesX[green] * kChromaUnit, &m.green.x);
+        pick(sei.primariesY[green] * kChromaUnit, &m.green.y);
+        pick(sei.primariesX[blue] * kChromaUnit, &m.blue.x);
+        pick(sei.primariesY[blue] * kChromaUnit, &m.blue.y);
+        pick(sei.whitePointX * kChromaUnit, &m.white.x);
+        pick(sei.whitePointY * kChromaUnit, &m.white.y);
+        pick(sei.maxLuminance * kLuminanceUnit, &m.maxLuminance);
+        pick(sei.minLuminance * kLuminanceUnit, &m.minLuminance);
+    }
+    if (sei.hasContentLightLevel) {
+        pick(sei.maxContentLightLevel, &info->maxCll);
+        pick(sei.maxPicAverageLightLevel, &info->maxFall);
+    }
 }
 
 bool isWorkDone(const C2Work& work) {
@@ -280,6 +382,11 @@ void DecodeComponent::stopTask() {
     mIsDraining = false;
     mPendingSpsCrops.clear();
     mSpsCrop.reset();
+    mPendingHdrStatic.clear();
+    mLastHdrStatic.reset();
+    mCurrentHdrStatic.reset();
+    mSeiHdr10Plus.clear();
+    mLastVp9Aspects.reset();
 
     releaseTask();
 }
@@ -363,6 +470,15 @@ c2_status_t DecodeComponent::queue_nb(std::list<std::unique_ptr<C2Work>>* const 
     if (currentState != ComponentState::RUNNING) {
         ALOGE("Could not queue at state: %s", ComponentStateToString(currentState));
         return C2_BAD_STATE;
+    }
+
+    // HDR10+ metadata set with setParameters() belongs to the frame queued
+    // right after it: hand it over with that work, as the framework does for
+    // its own codecs.
+    if (!items->empty()) {
+        for (auto& info : mIntfImpl->takeClientHdrDynamicInfo()) {
+            items->front()->input.configUpdate.push_back(std::move(info));
+        }
     }
 
     while (!items->empty()) {
@@ -490,6 +606,9 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
             mPendingColorAspectsChange = true;
             mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
         }
+        if (mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
+            parseHdrSei(linearBlock, work->input.ordinal.frameIndex.peeku());
+        }
         if (mIntfImpl->getVideoCodec() == VideoCodec::H264) {
             std::optional<Rect> crop = parseH264PictureCrop(linearBlock);
             if (crop) {
@@ -515,11 +634,106 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
         }
     }
 
+    // VP9 codes its color config in every key frame header.
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
+        C2StreamColorAspectsInfo::input codedAspects = {0u};
+        if (parseVp9ColorAspects(linearBlock, &codedAspects) &&
+            (!mLastVp9Aspects || mLastVp9Aspects->range != codedAspects.range ||
+             mLastVp9Aspects->matrix != codedAspects.matrix)) {
+            std::vector<std::unique_ptr<C2SettingResult>> failures;
+            if (mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures) == C2_OK) {
+                mLastVp9Aspects = codedAspects;
+                mPendingColorAspectsChange = true;
+                mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
+            }
+        }
+    }
+
+    // HEVC carries HDR static info (and HDR10+) in SEI ahead of the slices.
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
+        parseHdrSei(linearBlock, work->input.ordinal.frameIndex.peeku());
+    }
+
     updateFrameRate(work->input.ordinal.timestamp.peeku());
     // Clients change priority and operating rate with setParameters(), which
     // configures the interface directly: pick up the changes per frame.
     mDecoder->setControls(mIntfImpl->getDecoderControls());
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+void DecodeComponent::parseHdrSei(const C2ConstLinearBlock& input, uint64_t frameIndex) {
+    C2ReadView view = input.map().get();
+    if (view.error() != C2_OK) return;
+    HEVCNalParser parser(view.data(), view.capacity());
+    HEVCNalParser::HdrSei sei;
+    if (!parser.findHdrSei(&sei)) return;
+    if (!sei.hdr10Plus.empty()) mSeiHdr10Plus[frameIndex] = std::move(sei.hdr10Plus);
+    if (!sei.hasMasteringDisplay && !sei.hasContentLightLevel) return;
+
+    // Start from what the stream said before, else from the container.
+    C2HdrStaticMetadataStruct info{};
+    if (mLastHdrStatic) {
+        info = *mLastHdrStatic;
+    } else {
+        mIntfImpl->getHdrStaticInfo(&info);
+    }
+    mergeHdrSei(sei, &info);
+    if (mLastHdrStatic && hdrStaticEqual(info, *mLastHdrStatic)) return;
+
+    ALOGV("HDR SEI at frame %" PRIu64 ": R(%.4f,%.4f) G(%.4f,%.4f) B(%.4f,%.4f) W(%.4f,%.4f) "
+          "lum %.4f-%.1f cll %.0f fall %.0f",
+          frameIndex, info.mastering.red.x, info.mastering.red.y, info.mastering.green.x,
+          info.mastering.green.y, info.mastering.blue.x, info.mastering.blue.y,
+          info.mastering.white.x, info.mastering.white.y, info.mastering.minLuminance,
+          info.mastering.maxLuminance, info.maxCll, info.maxFall);
+    mLastHdrStatic = info;
+    mPendingHdrStatic.emplace_back(frameIndex, info);
+}
+
+void DecodeComponent::attachHdrDynamicInfo(C2Work* work, C2Buffer* buffer) {
+    const uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
+    // Drop SEI metadata of frames that never came out (no-show, flushed).
+    while (!mSeiHdr10Plus.empty() && mSeiHdr10Plus.begin()->first < frameIndex) {
+        mSeiHdr10Plus.erase(mSeiHdr10Plus.begin());
+    }
+
+    // The stream's own HDR10+ SEI wins over what the client passed.
+    std::shared_ptr<C2StreamHdrDynamicMetadataInfo::output> info;
+    auto it = mSeiHdr10Plus.find(frameIndex);
+    if (it != mSeiHdr10Plus.end()) {
+        info = C2StreamHdrDynamicMetadataInfo::output::AllocShared(
+                it->second.size(), 0u, C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40);
+        if (info) memcpy(info->m.data, it->second.data(), it->second.size());
+        mSeiHdr10Plus.erase(it);
+    } else {
+        for (const std::unique_ptr<C2Param>& param : work->input.configUpdate) {
+            if (!param) continue;
+            const uint8_t* data = nullptr;
+            size_t size = 0;
+            if (param->type() == C2StreamHdrDynamicMetadataInfo::input::PARAM_TYPE) {
+                const auto* in = static_cast<const C2StreamHdrDynamicMetadataInfo::input*>(
+                        param.get());
+                if (in->m.type_ != C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40) continue;
+                data = in->m.data;
+                size = in->flexCount();
+            } else if (param->type() == C2StreamHdr10PlusInfo::input::PARAM_TYPE) {
+                const auto* in = static_cast<const C2StreamHdr10PlusInfo::input*>(param.get());
+                data = in->m.value;
+                size = in->flexCount();
+            } else {
+                continue;
+            }
+            if (size == 0) continue;
+            info = C2StreamHdrDynamicMetadataInfo::output::AllocShared(
+                    size, 0u, C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40);
+            if (info) memcpy(info->m.data, data, size);
+        }
+    }
+    if (!info) return;
+
+    ALOGV("HDR10+ metadata (%zu bytes) on frame %" PRIu64, info->flexCount(), frameIndex);
+    buffer->setInfo(info);
+    work->worklets.front()->output.configUpdate.push_back(C2Param::Copy(*info));
 }
 
 void DecodeComponent::updateFrameRate(uint64_t timestampUs) {
@@ -705,6 +919,26 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     if (mCurrentColorAspects) {
         buffer->setInfo(mCurrentColorAspects);
     }
+    // HDR static info from the stream takes over from the container's, from
+    // the frame whose SEI carried it.
+    bool hdrStaticChanged = false;
+    while (!mPendingHdrStatic.empty() && mPendingHdrStatic.front().first <= frameIndex) {
+        auto info = std::make_shared<C2StreamHdrStaticInfo::output>(0u);
+        info->mastering = mPendingHdrStatic.front().second.mastering;
+        info->maxCll = mPendingHdrStatic.front().second.maxCll;
+        info->maxFall = mPendingHdrStatic.front().second.maxFall;
+        mCurrentHdrStatic = std::move(info);
+        mPendingHdrStatic.pop_front();
+        hdrStaticChanged = true;
+    }
+    if (mCurrentHdrStatic) {
+        buffer->setInfo(mCurrentHdrStatic);
+        if (hdrStaticChanged) {
+            work->worklets.front()->output.configUpdate.push_back(
+                    C2Param::Copy(*mCurrentHdrStatic));
+        }
+    }
+    attachHdrDynamicInfo(work, buffer.get());
     work->worklets.front()->output.buffers.emplace_back(std::move(buffer));
 
     // Check no-show frame by timestamps for VP8/VP9 cases before reporting the current work.

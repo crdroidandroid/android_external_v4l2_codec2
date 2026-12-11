@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
 
@@ -68,6 +69,12 @@ protected:
     void pumpPendingWorks();
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
+    // Looks for HDR SEI in a non-secure HEVC buffer and schedules the static
+    // info it carries for the output of |frameIndex| on.
+    void parseHdrSei(const C2ConstLinearBlock& input, uint64_t frameIndex);
+    // Puts the HDR10+ metadata of |work|'s frame, from the stream or the
+    // client, on |buffer| and in the work's output config.
+    void attachHdrDynamicInfo(C2Work* work, C2Buffer* buffer);
     void processWork(const int32_t bitstreamId, const C2Work* work);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
     // Measures the input frame rate from work timestamps and passes changes to |mDecoder|.
@@ -148,6 +155,19 @@ protected:
     bool mPendingColorAspectsChange = false;
     // The record of frame index to update color aspects. Details as above.
     uint64_t mPendingColorAspectsChangeFrameIndex;
+
+    // HDR static info from in-band SEI (HEVC), merged with the container's,
+    // keyed by the frame index it starts at.
+    std::deque<std::pair<uint64_t, C2HdrStaticMetadataStruct>> mPendingHdrStatic;
+    // The latest merged info scheduled, to skip SEI that repeats it.
+    std::optional<C2HdrStaticMetadataStruct> mLastHdrStatic;
+    // The info of the current output buffers; null until a stream SEI has
+    // carried any, so SDR streams get none.
+    std::shared_ptr<C2StreamHdrStaticInfo::output> mCurrentHdrStatic;
+    // HDR10+ metadata from the SEI of each frame (HEVC), by frame index.
+    std::map<uint64_t, std::vector<uint8_t>> mSeiHdr10Plus;
+    // The VP9 color config last read from a key frame.
+    std::optional<C2StreamColorAspectsInfo::input> mLastVp9Aspects;
 
     // H.264 picture rectangles from the SPS of each codec config work, keyed by
     // the frame index they start at. The driver may report a new crop a frame

@@ -19,6 +19,12 @@
 namespace android {
 namespace {
 
+// HDR dynamic metadata is opaque per-frame data; any value is fine.
+template <typename T>
+C2R HdrDynamicInfoSetter(bool /* mayBlock */, C2InterfaceHelper::C2P<T>& /* me */) {
+    return C2R::Ok();
+}
+
 constexpr size_t k1080pArea = 1920 * 1088;
 constexpr size_t k4KArea = 3840 * 2160;
 // Input bitstream buffer size for up to 1080p streams.
@@ -126,6 +132,20 @@ C2R DecodeInterface::MergedColorAspectsSetter(bool /* mayBlock */,
     merged.set().transfer =
             coded.v.transfer == TRANSFER_UNSPECIFIED ? def.v.transfer : coded.v.transfer;
     merged.set().matrix = coded.v.matrix == MATRIX_UNSPECIFIED ? def.v.matrix : coded.v.matrix;
+    return C2R::Ok();
+}
+
+// static
+C2R DecodeInterface::MergedColorAspectsPreferDefaultSetter(
+        bool /* mayBlock */, C2P<C2StreamColorAspectsInfo::output>& merged,
+        const C2P<C2StreamColorAspectsTuning::output>& def,
+        const C2P<C2StreamColorAspectsInfo::input>& coded) {
+    merged.set().range = def.v.range == RANGE_UNSPECIFIED ? coded.v.range : def.v.range;
+    merged.set().primaries =
+            def.v.primaries == PRIMARIES_UNSPECIFIED ? coded.v.primaries : def.v.primaries;
+    merged.set().transfer =
+            def.v.transfer == TRANSFER_UNSPECIFIED ? coded.v.transfer : def.v.transfer;
+    merged.set().matrix = def.v.matrix == MATRIX_UNSPECIFIED ? coded.v.matrix : def.v.matrix;
     return C2R::Ok();
 }
 
@@ -470,6 +490,35 @@ DecodeInterface::DecodeInterface(const std::string& name,
                         .build());
     }
 
+    // HDR10+: HEVC carries it in SEI, VP9 in the container (the client passes
+    // it with each frame). Main10 HDR10+ and VP9 profile 2 HDR10+ are listed
+    // for decoders that declare it on the output.
+    if (*mVideoCodec == VideoCodec::HEVC || *mVideoCodec == VideoCodec::VP9) {
+        helper->addStructDescriptors<C2HdrDynamicMetadataStruct>();
+        mHdrDynamicInput = C2StreamHdrDynamicMetadataInfo::input::AllocShared(
+                0, 0u, C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40);
+        addParameter(DefineParam(mHdrDynamicInput, C2_PARAMKEY_INPUT_HDR_DYNAMIC_INFO)
+                             .withDefault(mHdrDynamicInput)
+                             .withFields({
+                                     C2F(mHdrDynamicInput, m.type_)
+                                             .oneOf({C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40}),
+                                     C2F(mHdrDynamicInput, m.data).any(),
+                             })
+                             .withSetter(HdrDynamicInfoSetter<C2StreamHdrDynamicMetadataInfo::input>)
+                             .build());
+        mHdrDynamicOutput = C2StreamHdrDynamicMetadataInfo::output::AllocShared(
+                0, 0u, C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40);
+        addParameter(DefineParam(mHdrDynamicOutput, C2_PARAMKEY_OUTPUT_HDR_DYNAMIC_INFO)
+                             .withDefault(mHdrDynamicOutput)
+                             .withFields({
+                                     C2F(mHdrDynamicOutput, m.type_)
+                                             .oneOf({C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40}),
+                                     C2F(mHdrDynamicOutput, m.data).any(),
+                             })
+                             .withSetter(HdrDynamicInfoSetter<C2StreamHdrDynamicMetadataInfo::output>)
+                             .build());
+    }
+
     addParameter(
             DefineParam(mDefaultColorAspects, C2_PARAMKEY_DEFAULT_COLOR_ASPECTS)
                     .withDefault(new C2StreamColorAspectsTuning::output(
@@ -522,7 +571,29 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .build());
 
     // At this moment v4l2_codec2 support decoding this information only for
-    // unprotected H264 and both protected and unprotected HEVC.
+    // unprotected H264 and VP9 and both protected and unprotected HEVC. VP9
+    // signals only the matrix and the range, in its key frame headers.
+    if (mVideoCodec == VideoCodec::VP9 && !secureMode) {
+        addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
+                             .withDefault(new C2StreamColorAspectsInfo::output(
+                                     0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
+                                     C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
+                             .withFields({C2F(mColorAspects, range)
+                                                  .inRange(C2Color::RANGE_UNSPECIFIED,
+                                                           C2Color::RANGE_OTHER),
+                                          C2F(mColorAspects, primaries)
+                                                  .inRange(C2Color::PRIMARIES_UNSPECIFIED,
+                                                           C2Color::PRIMARIES_OTHER),
+                                          C2F(mColorAspects, transfer)
+                                                  .inRange(C2Color::TRANSFER_UNSPECIFIED,
+                                                           C2Color::TRANSFER_OTHER),
+                                          C2F(mColorAspects, matrix)
+                                                  .inRange(C2Color::MATRIX_UNSPECIFIED,
+                                                           C2Color::MATRIX_OTHER)})
+                             .withSetter(MergedColorAspectsPreferDefaultSetter,
+                                         mDefaultColorAspects, mCodedColorAspects)
+                             .build());
+    }
     if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC) {
         addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
                              .withDefault(new C2StreamColorAspectsInfo::output(
@@ -556,6 +627,48 @@ DecoderControls DecodeInterface::getDecoderControls() const {
     const float rate = mOperatingRate->value;
     controls.operatingRate = (rate > 0.0f || rate < 0.0f) ? rate : 0.0f;
     return controls;
+}
+
+c2_status_t DecodeInterface::config(const std::vector<C2Param*>& params, c2_blocking_t mayBlock,
+                                    std::vector<std::unique_ptr<C2SettingResult>>* const failures,
+                                    bool updateParams,
+                                    std::vector<std::shared_ptr<C2Param>>* changes) {
+    const c2_status_t err =
+            C2InterfaceHelper::config(params, mayBlock, failures, updateParams, changes);
+    if (!mHdrDynamicInput) return err;
+    // setParameters() on a vendor codec configures the interface right away,
+    // before the frame it belongs to is queued: keep it for that frame.
+    for (C2Param* param : params) {
+        if (param == nullptr || !*param ||
+            param->type() != C2StreamHdrDynamicMetadataInfo::input::PARAM_TYPE) {
+            continue;
+        }
+        const auto* info = static_cast<const C2StreamHdrDynamicMetadataInfo::input*>(param);
+        if (info->flexCount() == 0 ||
+            info->m.type_ != C2Config::HDR_DYNAMIC_METADATA_TYPE_SMPTE_2094_40) {
+            continue;
+        }
+        ALOGV("Client HDR10+ info, %zu bytes", info->flexCount());
+        std::lock_guard<std::mutex> lock(mClientHdrDynamicLock);
+        mClientHdrDynamic.push_back(C2Param::Copy(*param));
+    }
+    return err;
+}
+
+std::vector<std::unique_ptr<C2Param>> DecodeInterface::takeClientHdrDynamicInfo() {
+    std::vector<std::unique_ptr<C2Param>> infos;
+    std::lock_guard<std::mutex> lock(mClientHdrDynamicLock);
+    infos.swap(mClientHdrDynamic);
+    return infos;
+}
+
+bool DecodeInterface::getHdrStaticInfo(C2HdrStaticMetadataStruct* info) const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mHdrStaticInfo) return false;
+    info->mastering = mHdrStaticInfo->mastering;
+    info->maxCll = mHdrStaticInfo->maxCll;
+    info->maxFall = mHdrStaticInfo->maxFall;
+    return true;
 }
 
 size_t DecodeInterface::getInputBufferSize() const {

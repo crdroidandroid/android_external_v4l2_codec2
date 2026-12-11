@@ -40,6 +40,20 @@ public:
     size_t getInputBufferSize() const;
     c2_status_t queryColorAspects(
             std::shared_ptr<C2StreamColorAspectsInfo::output>* targetColorAspects);
+    // HDR dynamic metadata (HDR10+) the client set for the next input frame
+    // with setParameters(), oldest first. Taking them clears them.
+    std::vector<std::unique_ptr<C2Param>> takeClientHdrDynamicInfo();
+
+    // C2InterfaceHelper: also keeps the HDR dynamic metadata the client sets,
+    // so it can travel with the frame queued after it.
+    c2_status_t config(const std::vector<C2Param*>& params, c2_blocking_t mayBlock,
+                       std::vector<std::unique_ptr<C2SettingResult>>* const failures,
+                       bool updateParams = true,
+                       std::vector<std::shared_ptr<C2Param>>* changes = nullptr) override;
+
+    // HDR static info configured by the client (from the container); false
+    // when the codec has none.
+    bool getHdrStaticInfo(C2HdrStaticMetadataStruct* info) const;
 
 private:
     // Configurable parameter setters.
@@ -59,6 +73,11 @@ private:
 
     static C2R HdrStaticInfoSetter(bool mayBlock, C2P<C2StreamHdrStaticInfo::output>& me);
 
+    // VP9: the container's aspects win, the bitstream fills the gaps.
+    static C2R MergedColorAspectsPreferDefaultSetter(
+            bool mayBlock, C2P<C2StreamColorAspectsInfo::output>& merged,
+            const C2P<C2StreamColorAspectsTuning::output>& def,
+            const C2P<C2StreamColorAspectsInfo::input>& coded);
     static C2R MergedColorAspectsSetter(bool mayBlock,
                                         C2P<C2StreamColorAspectsInfo::output>& merged,
                                         const C2P<C2StreamColorAspectsTuning::output>& def,
@@ -121,6 +140,14 @@ private:
     std::shared_ptr<C2RealTimePriorityTuning> mPriority;
     // Low-latency mode (KEY_LOW_LATENCY); also drops the output delay to 0.
     std::shared_ptr<C2GlobalLowLatencyModeTuning> mLowLatency;
+
+    // HDR10+ (SMPTE ST 2094-40) metadata: per frame, from the client on input
+    // (VP9 in WebM carries it in the container) and on output. Declaring the
+    // output is what makes the framework list the HDR10+ profiles.
+    std::shared_ptr<C2StreamHdrDynamicMetadataInfo::input> mHdrDynamicInput;
+    std::shared_ptr<C2StreamHdrDynamicMetadataInfo::output> mHdrDynamicOutput;
+    std::mutex mClientHdrDynamicLock;
+    std::vector<std::unique_ptr<C2Param>> mClientHdrDynamic;
 
     c2_status_t mInitStatus;
     std::optional<VideoCodec> mVideoCodec;

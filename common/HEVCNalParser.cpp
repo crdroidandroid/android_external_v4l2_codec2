@@ -363,4 +363,122 @@ bool HEVCNalParser::findCodedColorAspects(ColorAspects* colorAspects) {
     return false;  // The NAL unit doesn't contain color aspects info.
 }
 
+namespace {
+
+constexpr uint8_t kPrefixSeiType = 39;
+constexpr uint8_t kFirstNonVclType = 32;
+
+constexpr uint32_t kSeiUserDataRegisteredItuTT35 = 4;
+constexpr uint32_t kSeiMasteringDisplayColourVolume = 137;
+constexpr uint32_t kSeiContentLightLevelInfo = 144;
+
+// NAL payload with the emulation prevention bytes (00 00 03) removed.
+std::vector<uint8_t> unescapeRbsp(const uint8_t* data, size_t length) {
+    std::vector<uint8_t> rbsp;
+    rbsp.reserve(length);
+    size_t zeros = 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (zeros >= 2 && data[i] == 0x03) {
+            zeros = 0;
+            continue;
+        }
+        zeros = data[i] == 0x00 ? zeros + 1 : 0;
+        rbsp.push_back(data[i]);
+    }
+    return rbsp;
+}
+
+uint16_t readU16(const uint8_t* p) {
+    return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+
+uint32_t readU32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+}
+
+bool isHdr10Plus(const uint8_t* p, size_t size) {
+    // itu_t_t35_country_code 0xB5 (USA), terminal_provider_code 0x003C,
+    // terminal_provider_oriented_code 0x0001, application_identifier 4.
+    static constexpr uint8_t kHeader[] = {0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04};
+    return size > sizeof(kHeader) && std::equal(kHeader, kHeader + sizeof(kHeader), p);
+}
+
+// Parses the SEI messages of one SEI RBSP (the two-byte NAL header removed).
+bool parseSeiRbsp(const std::vector<uint8_t>& rbsp, HEVCNalParser::HdrSei* sei) {
+    bool found = false;
+    size_t pos = 0;
+    const size_t end = rbsp.size();
+    // A message takes at least two bytes; the RBSP ends with
+    // rbsp_trailing_bits (0x80).
+    while (end - pos >= 2) {
+        uint32_t payloadType = 0;
+        while (pos < end && rbsp[pos] == 0xFF) {
+            payloadType += 255;
+            ++pos;
+        }
+        if (pos >= end) break;
+        payloadType += rbsp[pos++];
+        uint32_t payloadSize = 0;
+        while (pos < end && rbsp[pos] == 0xFF) {
+            payloadSize += 255;
+            ++pos;
+        }
+        if (pos >= end) break;
+        payloadSize += rbsp[pos++];
+        if (payloadSize > end - pos) break;
+        const uint8_t* p = rbsp.data() + pos;
+
+        switch (payloadType) {
+        case kSeiMasteringDisplayColourVolume:
+            if (payloadSize >= 24) {
+                for (int c = 0; c < 3; ++c) {
+                    sei->primariesX[c] = readU16(p + 4 * c);
+                    sei->primariesY[c] = readU16(p + 4 * c + 2);
+                }
+                sei->whitePointX = readU16(p + 12);
+                sei->whitePointY = readU16(p + 14);
+                sei->maxLuminance = readU32(p + 16);
+                sei->minLuminance = readU32(p + 20);
+                sei->hasMasteringDisplay = true;
+                found = true;
+            }
+            break;
+        case kSeiContentLightLevelInfo:
+            if (payloadSize >= 4) {
+                sei->maxContentLightLevel = readU16(p);
+                sei->maxPicAverageLightLevel = readU16(p + 2);
+                sei->hasContentLightLevel = true;
+                found = true;
+            }
+            break;
+        case kSeiUserDataRegisteredItuTT35:
+            if (isHdr10Plus(p, payloadSize)) {
+                sei->hdr10Plus.assign(p, p + payloadSize);
+                found = true;
+            }
+            break;
+        default:
+            break;
+        }
+        pos += payloadSize;
+        if (end - pos <= 1) break;  // only rbsp_trailing_bits left
+    }
+    return found;
+}
+
+}  // namespace
+
+bool HEVCNalParser::findHdrSei(HdrSei* sei) {
+    bool found = false;
+    while (locateNextNal()) {
+        if (length() < 3) continue;
+        const uint8_t nalType = type();
+        if (nalType < kFirstNonVclType) break;  // the first slice: no prefix SEI after it
+        if (nalType != kPrefixSeiType) continue;
+        // Skip the two-byte NAL unit header.
+        found |= parseSeiRbsp(unescapeRbsp(data() + 2, length() - 2), sei);
+    }
+    return found;
+}
+
 }  // namespace android
