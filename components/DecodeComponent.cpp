@@ -226,6 +226,30 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
                                   mDecoderTaskRunner);
 }
 
+bool DecodeComponent::canUseCompressedOutput() {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+    static const bool kEnabled =
+            property_get_bool("ro.vendor.v4l2_codec2.decoder.ubwc", true);
+    if (!kEnabled) return false;
+    // A client that reads the frames (ByteBuffer mode, ImageReader for YUV)
+    // configures a YUV color format; a plain Surface gets the opaque one.
+    if (mIntfImpl->getPixelFormat() != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED) return false;
+
+    auto sharedThis = weak_from_this().lock();
+    if (sharedThis == nullptr) return false;
+    std::shared_ptr<C2BlockPool> blockPool;
+    if (GetCodec2BlockPool(mIntfImpl->getBlockPoolId(), std::move(sharedThis), &blockPool) !=
+                C2_OK ||
+        !blockPool) {
+        return false;
+    }
+    const C2Allocator::id_t allocator = blockPool->getAllocatorId();
+    const bool toSurface = allocator == C2PlatformAllocatorStore::BUFFERQUEUE ||
+                           allocator == C2PlatformAllocatorStore::IGBA;
+    ALOGV("%s(): allocator %u -> %d", __func__, allocator, toSurface);
+    return toSurface;
+}
+
 c2_status_t DecodeComponent::stop() {
     ALOGV("%s()", __func__);
     std::lock_guard<std::mutex> lock(mStartStopLock);

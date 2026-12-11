@@ -69,8 +69,34 @@ int32_t operatingRateToQ16(float fps) {
     return std::max(static_cast<int32_t>(q16), kDefaultOperatingRateQ16);
 }
 
+// msm_vidc UBWC capture formats (v4l2_fourcc('Q','1','2','8') / ('Q','1','2','A')):
+// NV12 and 10-bit TP10 in Qualcomm's compressed tiled layout, one plane each.
+// The display engine reads them directly and rotates them inline, which
+// linear NV12/P010 cannot do at 4K60.
+constexpr uint32_t kV4L2PixFmtNV12Ubwc = v4l2_fourcc('Q', '1', '2', '8');
+constexpr uint32_t kV4L2PixFmtTP10Ubwc = v4l2_fourcc('Q', '1', '2', 'A');
+
+bool isUbwcPixFmt(uint32_t pixfmt) {
+    return pixfmt == kV4L2PixFmtNV12Ubwc || pixfmt == kV4L2PixFmtTP10Ubwc;
+}
+
+// The UBWC format with the bit depth of |pixfmt|.
+uint32_t toUbwcPixFmt(uint32_t pixfmt) {
+    if (isUbwcPixFmt(pixfmt)) return pixfmt;
+    return pixfmt == V4L2_PIX_FMT_P010 ? kV4L2PixFmtTP10Ubwc : kV4L2PixFmtNV12Ubwc;
+}
+
+// The linear format with the bit depth of |pixfmt|.
+uint32_t toLinearPixFmt(uint32_t pixfmt) {
+    if (pixfmt == kV4L2PixFmtTP10Ubwc) return V4L2_PIX_FMT_P010;
+    if (pixfmt == kV4L2PixFmtNV12Ubwc) return V4L2_PIX_FMT_NV12;
+    return pixfmt;
+}
+
 // Extra buffers for transmitting in the whole video pipeline.
 constexpr size_t kNumExtraOutputBuffers = 4;
+// Extra buffers with UBWC output, where the driver holds the reference frames.
+constexpr size_t kNumExtraUbwcOutputBuffers = 2;
 
 bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
     C2ReadView view = input.map().get();
@@ -112,11 +138,13 @@ std::unique_ptr<VideoDecoder> V4L2Decoder::Create(
         uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb,
         scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
-        const DecoderControls& controls, bool* outOfResources) {
+        const DecoderControls& controls, CompressedOutputCB compressedOutputCb,
+        bool* outOfResources) {
     std::unique_ptr<V4L2Decoder> decoder =
             ::base::WrapUnique<V4L2Decoder>(new V4L2Decoder(debugStreamId, taskRunner));
     if (!decoder->start(codec, inputBufferSize, minNumOutputBuffers, std::move(getPoolCb),
-                        std::move(outputCb), std::move(errorCb), isSecure, controls)) {
+                        std::move(outputCb), std::move(errorCb), isSecure, controls,
+                        std::move(compressedOutputCb))) {
         if (outOfResources) *outOfResources = decoder->mOutOfResources;
         return nullptr;
     }
@@ -159,7 +187,8 @@ V4L2Decoder::~V4L2Decoder() {
 
 bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
                         const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-                        ErrorCB errorCb, bool isSecure, const DecoderControls& controls) {
+                        ErrorCB errorCb, bool isSecure, const DecoderControls& controls,
+                        CompressedOutputCB compressedOutputCb) {
     ATRACE_CALL();
     ALOGV("%s(codec=%s, inputBufferSize=%zu, minNumOutputBuffers=%zu)", __func__,
           VideoCodecToString(codec), inputBufferSize, minNumOutputBuffers);
@@ -167,6 +196,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
 
     mMinNumOutputBuffers = minNumOutputBuffers;
     mGetPoolCb = std::move(getPoolCb);
+    mCompressedOutputCb = std::move(compressedOutputCb);
     mOutputCb = std::move(outputCb);
     mErrorCb = std::move(errorCb);
     mCodec = codec;
@@ -306,7 +336,7 @@ bool V4L2Decoder::setupInitialOutput() {
         return false;
     }
 
-    if (!startOutputQueue(1, V4L2_MEMORY_DMABUF)) {
+    if (!startOutputQueue(1, V4L2_MEMORY_DMABUF, false)) {
         ALOGE("Failed to start initialy output queue");
         return false;
     }
@@ -374,16 +404,15 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
     return false;
 }
 
-bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory) {
+bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory,
+                                   bool clientBuffers) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     const std::optional<struct v4l2_format> format = getFormatInfo();
-    std::optional<size_t> numOutputBuffers = getNumOutputBuffers();
-    if (!format || !numOutputBuffers) {
+    if (!format) {
         return false;
     }
-    *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
 
     if (mOutputQueue->isStreaming()) {
         mOutputQueue->streamoff();
@@ -393,14 +422,28 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     }
 
     const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
-    if (!setupOutputFormat(codedSize, format->fmt.pix_mp.pixelformat)) {
+    uint32_t pixfmt = format->fmt.pix_mp.pixelformat;
+    // The initial output (before the first resolution change) has no client
+    // buffers and stays linear. After that, frames for a Surface go UBWC.
+    const bool ubwc = clientBuffers && mCompressedOutputCb && mCompressedOutputCb.Run();
+    pixfmt = ubwc ? toUbwcPixFmt(pixfmt) : toLinearPixFmt(pixfmt);
+    if (!setupOutputFormat(codedSize, pixfmt)) {
         return false;
     }
 
     const std::optional<struct v4l2_format> adjustedFormat = getFormatInfo();
-    if (!adjustedFormat) {
+    // The minimum depends on the format: with UBWC the driver decodes into the
+    // client buffers (no separate reference buffers) and keeps the reference
+    // frames among them, so it asks for more, and a few more keep the display
+    // fed while it holds them.
+    std::optional<size_t> numOutputBuffers = getNumOutputBuffers();
+    if (!adjustedFormat || !numOutputBuffers) {
         return false;
     }
+    if (isUbwcPixFmt(adjustedFormat->fmt.pix_mp.pixelformat)) {
+        *numOutputBuffers += kNumExtraUbwcOutputBuffers;
+    }
+    *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
     mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
     mVisibleRect = getVisibleRect(mCodedSize);
 
@@ -927,7 +970,7 @@ bool V4L2Decoder::changeResolution() {
         mInitialEosBuffer = nullptr;
     }
 
-    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF)) {
+    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_DMABUF, true)) {
         ALOGE("Failed to start output queue during DRC.");
         return false;
     }
@@ -945,9 +988,21 @@ bool V4L2Decoder::changeResolution() {
     mVideoFramePool.reset();
     // Use flexible pixel 420 format YCBCR_420_888 for 8-bit and P010 for 10-bit.
     const std::optional<struct v4l2_format> format = getFormatInfo();
-    HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
-                                          ? HalPixelFormat::YCBCR_P010
-                                          : HalPixelFormat::YCBCR_420_888;
+    HalPixelFormat outputFormat;
+    switch (format->fmt.pix_mp.pixelformat) {
+    case V4L2_PIX_FMT_P010:
+        outputFormat = HalPixelFormat::YCBCR_P010;
+        break;
+    case kV4L2PixFmtNV12Ubwc:
+        outputFormat = HalPixelFormat::NV12_UBWC;
+        break;
+    case kV4L2PixFmtTP10Ubwc:
+        outputFormat = HalPixelFormat::TP10_UBWC;
+        break;
+    default:
+        outputFormat = HalPixelFormat::YCBCR_420_888;
+        break;
+    }
     mVideoFramePool =
             mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
     if (!mVideoFramePool) {
@@ -960,6 +1015,15 @@ bool V4L2Decoder::changeResolution() {
 }
 
 bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt) {
+    if (isUbwcPixFmt(requestedpixfmt)) {
+        if (mOutputQueue->setFormat(requestedpixfmt, size, 0) != std::nullopt) {
+            ALOGI("Output %s in UBWC", toString(size).c_str());
+            return true;
+        }
+        // A driver without UBWC capture: linear it is.
+        ALOGW("UBWC output not supported, using linear");
+        return setupOutputFormat(size, toLinearPixFmt(requestedpixfmt));
+    }
     if (requestedpixfmt != 0) {
         if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(),
                       requestedpixfmt) != kSupportedOutputFourccs.end()) {

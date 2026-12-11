@@ -99,6 +99,10 @@ const char* HalPixelFormatToString(HalPixelFormat format) {
         return "YV12";
     case HalPixelFormat::NV12:
         return "NV12";
+    case HalPixelFormat::NV12_UBWC:
+        return "NV12_UBWC";
+    case HalPixelFormat::TP10_UBWC:
+        return "TP10_UBWC";
     }
 }
 

@@ -43,7 +43,8 @@ public:
             uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
             const size_t minNumOutputBuffers, GetPoolCB getPoolCB, OutputCB outputCb,
             ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure,
-            const DecoderControls& controls, bool* outOfResources = nullptr);
+            const DecoderControls& controls, CompressedOutputCB compressedOutputCb,
+            bool* outOfResources = nullptr);
     ~V4L2Decoder() override;
 
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
@@ -76,7 +77,8 @@ private:
     V4L2Decoder(uint32_t debugStreamId, scoped_refptr<::base::SequencedTaskRunner> taskRunner);
     bool start(const VideoCodec& codec, const size_t inputBufferSize,
                const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-               ErrorCB errorCb, bool isSecure, const DecoderControls& controls);
+               ErrorCB errorCb, bool isSecure, const DecoderControls& controls,
+               CompressedOutputCB compressedOutputCb);
     // S_CTRL of a msm_vidc private control; logs and returns false on failure.
     bool setVidcCtrl(uint32_t id, int32_t value, const char* name);
     void applyOperatingRate(float fps);
@@ -89,7 +91,8 @@ private:
     // Find the first output format and sets output to its minimal resolution.
     bool setupMinimalOutputFormat();
     // Allocates the at least |minOutputBuffersCount| of output buffers using set format
-    bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory);
+    bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory,
+                          bool clientBuffers);
 
     void pumpDecodeRequest();
 
@@ -157,6 +160,7 @@ private:
 
     size_t mMinNumOutputBuffers = 0;
     GetPoolCB mGetPoolCb;
+    CompressedOutputCB mCompressedOutputCb;
     OutputCB mOutputCb;
     DecodeCB mDrainCb;
     ErrorCB mErrorCb;

@@ -50,6 +50,9 @@ public:
     using DecodeCB = ::base::OnceCallback<void(DecodeStatus)>;
     using OutputCB = ::base::RepeatingCallback<void(std::unique_ptr<VideoFrame>)>;
     using ErrorCB = ::base::RepeatingCallback<void()>;
+    // Whether the output may use a compressed (UBWC) layout: true only when
+    // the frames go to a Surface nobody reads with the CPU.
+    using CompressedOutputCB = ::base::RepeatingCallback<bool()>;
 
     virtual ~VideoDecoder();
 

@@ -77,6 +77,10 @@ protected:
     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,
                                                       HalPixelFormat pixelFormat,
                                                       size_t numBuffers);
+    // Whether decoded frames may be in a compressed (UBWC) layout: they go to a
+    // Surface (the client chose no CPU-readable color format) and
+    // ro.vendor.v4l2_codec2.decoder.ubwc is not false.
+    bool canUseCompressedOutput();
     // Detect and report works with no-show frame, only used at VP8 and VP9.
     void detectNoShowFrameWorksAndReportIfFinished(const C2WorkOrdinalStruct& currOrdinal);
 
