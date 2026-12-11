@@ -53,6 +53,9 @@ constexpr uint32_t kVidcMaxHierCodingLayer = kVidcBase + 120;
 // Per-frame regions of interest: up to 16 x {left, top, width, height, qp delta} (U32 array).
 constexpr uint32_t kVidcRoiRects = kVidcBase + 200;
 constexpr size_t kMaxRoiRects = 16;
+// The driver's own rate control mode over BITRATE_MODE: 0 follows it, 2 = CBR_VFR.
+constexpr uint32_t kVidcRcModeExt = kVidcBase + 201;
+constexpr int32_t kVidcRcExtCbrVfr = 2;
 // The driver's rate control modes: its CQ is not the upstream V4L2 value (2 is CBR_VFR here).
 constexpr int32_t kVidcRcVbr = 0;
 constexpr int32_t kVidcRcCbr = 1;
@@ -762,6 +765,11 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
         rc = kVidcRcCbr;
     }
     if (!setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, rc, true)) return false;
+    // CBR that may skip frames is the driver's CBR_VFR, as the platform encoders map it.
+    if (c.bitrateMode == C2Config::BITRATE_CONST_SKIP_ALLOWED && stdRc &&
+        mDevice->isCtrlExposed(kVidcRcModeExt)) {
+        setCtrl(kVidcRcModeExt, kVidcRcExtCbrVfr);
+    }
     // Must follow the mode: the driver takes the mode when rate control is enabled.
     setCtrl(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
     if (c.bitrateMode == C2Config::BITRATE_IGNORE) {
