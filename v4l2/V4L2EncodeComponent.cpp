@@ -57,55 +57,37 @@ V4L2EncodeComponent::~V4L2EncodeComponent() {
 bool V4L2EncodeComponent::initializeEncoder() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(!mInputFormatConverter);
     ALOG_ASSERT(!mEncoder);
 
     mLastFrameTime = std::nullopt;
 
-    // Get the requested profile and level.
-    C2Config::profile_t outputProfile = mInterface->getOutputProfile();
+    EncoderConfig config = mInterface->getEncoderConfig();
 
-    // CSD only needs to be extracted when using an H.264 profile.
-    mExtractCSD = isH264Profile(outputProfile);
+    // The parameter sets go to the framework as codec config.
+    mExtractCSD = isH264Profile(config.profile) ||
+                  (config.profile >= C2Config::PROFILE_HEVC_MAIN &&
+                   config.profile <= C2Config::PROFILE_HEVC_3D_MAIN);
 
-    std::optional<uint8_t> h264Level;
-    if (isH264Profile(outputProfile)) {
-        h264Level = c2LevelToV4L2Level(mInterface->getOutputLevel());
-    }
-
-    // Get the stride used by the C2 framework, as this might be different from the stride used by
-    // the V4L2 encoder.
-    std::optional<uint32_t> stride =
-            getVideoFrameStride(VideoEncoder::kInputPixelFormat, mInterface->getInputVisibleSize());
-    if (!stride) {
-        ALOGE("Failed to get video frame stride");
-        reportError(C2_CORRUPTED);
-        return false;
-    }
-
-    // Get the requested bitrate mode and bitrate. The C2 framework doesn't offer a parameter to
-    // configure the peak bitrate, so we use a multiple of the target bitrate.
-    mBitrateMode = mInterface->getBitrateMode();
-    if (property_get_bool("persist.vendor.v4l2_codec2.disable_vbr", false)) {
-        // NOTE: This is a workaround for b/235771157.
+    if (property_get_bool("persist.vendor.v4l2_codec2.disable_vbr", false) &&
+        config.bitrateMode == C2Config::BITRATE_VARIABLE) {
         ALOGW("VBR is disabled on this device");
-        mBitrateMode = C2Config::BITRATE_CONST;
+        config.bitrateMode = C2Config::BITRATE_CONST;
     }
-
-    mBitrate = mInterface->getBitrate();
+    mBitrateMode = config.bitrateMode;
+    mBitrate = config.bitrate;
+    mFramerate = static_cast<uint32_t>(config.frameRate + 0.5f);
+    mReorder = config.bFrames > 0;
 
     mEncoder = V4L2Encoder::create(
-            outputProfile, h264Level, mInterface->getInputVisibleSize(), *stride,
-            mInterface->getKeyFramePeriod(), mBitrateMode, mBitrate,
-            mBitrate * VideoEncoder::kPeakBitrateMultiplier,
-            ::base::BindRepeating(&V4L2EncodeComponent::fetchOutputBlock, mWeakThis),
+            config, ::base::BindRepeating(&V4L2EncodeComponent::fetchOutputBlock, mWeakThis),
             ::base::BindRepeating(&V4L2EncodeComponent::onInputBufferDone, mWeakThis),
             ::base::BindRepeating(&V4L2EncodeComponent::onOutputBufferDone, mWeakThis),
             ::base::BindRepeating(&V4L2EncodeComponent::onDrainDone, mWeakThis),
             ::base::BindRepeating(&V4L2EncodeComponent::reportError, mWeakThis, C2_CORRUPTED),
-            mEncoderTaskRunner);
+            mEncoderTaskRunner, &mStartStatus);
     if (!mEncoder) {
-        ALOGE("Failed to create V4L2Encoder (profile: %s)", profileToString(outputProfile));
+        ALOGE("Failed to create V4L2Encoder (profile: %s, status %d)",
+              profileToString(config.profile), mStartStatus);
         return false;
     }
 

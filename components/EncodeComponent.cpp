@@ -29,6 +29,7 @@
 #include <v4l2_codec2/common/FormatConverter.h>
 #include <v4l2_codec2/common/H264.h>
 #include <v4l2_codec2/components/BitstreamBuffer.h>
+#include <v4l2_codec2/components/EncodeInputConverter.h>
 #include <v4l2_codec2/components/EncodeInterface.h>
 #include <v4l2_codec2/components/VideoEncoder.h>
 
@@ -36,21 +37,6 @@ using android::hardware::graphics::common::V1_0::BufferUsage;
 
 namespace android {
 
-namespace {
-// Create an input frame from the specified graphic block.
-std::unique_ptr<VideoEncoder::InputFrame> createInputFrame(
-        const C2ConstGraphicBlock& block, VideoPixelFormat format,
-        const std::vector<VideoFramePlane>& planes, uint64_t index, int64_t timestamp) {
-    std::vector<int> fds;
-    const C2Handle* const handle = block.handle();
-    for (int i = 0; i < handle->numFds; i++) {
-        fds.emplace_back(handle->data[i]);
-    }
-
-    return std::make_unique<VideoEncoder::InputFrame>(std::move(fds), planes, format, index,
-                                                      timestamp);
-}
-}  // namespace
 
 // Get the video frame layout from the specified |inputBlock|.
 // TODO(dstaessens): Clean up code extracting layout from a C2GraphicBlock.
@@ -233,7 +219,8 @@ c2_status_t EncodeComponent::start() {
 
     if (!success) {
         ALOGE("Failed to initialize encoder");
-        return C2_CORRUPTED;
+        mEncoderThread.Stop();
+        return mStartStatus;
     }
 
     setComponentState(ComponentState::RUNNING);
@@ -403,9 +390,9 @@ void EncodeComponent::stopTask(::base::WaitableEvent* done) {
     // Flushing the encoder will abort all pending work.
     flush();
 
-    mInputFormatConverter.reset();
-    mInputPixelFormat = VideoPixelFormat::UNKNOWN;
-    mInputLayout.clear();
+    mInputConverter.reset();
+    mInputPathChosen = false;
+    mDroppedFrames.clear();
 
     mEncoder.reset();
     mOutputBlockPool.reset();
@@ -459,88 +446,71 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
         return;
     }
 
-    // If this is the first input frame, create an input format converter if the V4L2 device doesn't
-    // support the requested input format.
-    if ((mInputPixelFormat == VideoPixelFormat::UNKNOWN) && !work->input.buffers.empty()) {
-        VideoPixelFormat format = VideoPixelFormat::UNKNOWN;
-        if (!getVideoFrameLayout(work->input.buffers.front()->data().graphicBlocks().front(),
-                                 &format)) {
-            ALOGE("Failed to get input block's layout");
-            reportError(C2_CORRUPTED);
-            return;
-        }
-        if (mEncoder->inputFormat() != format) {
-            ALOG_ASSERT(!mInputFormatConverter);
-            ALOGV("Creating input format convertor (%s)",
-                  videoPixelFormatToString(mEncoder->inputFormat()).c_str());
-            mInputFormatConverter =
-                    FormatConverter::create(mEncoder->inputFormat(), mEncoder->visibleSize(),
-                                            VideoEncoder::kInputBufferCount, mEncoder->codedSize());
-            if (!mInputFormatConverter) {
-                ALOGE("Failed to created input format convertor");
-                reportError(C2_CORRUPTED);
-                return;
-            }
-        }
-    }
-
-    // If conversion is required but no free buffers are available we queue the work item.
-    if (mInputFormatConverter && !mInputFormatConverter->isReady()) {
-        ALOGV("Input format convertor ran out of buffers");
+    // Work waiting for a conversion buffer keeps its place: later work waits behind it.
+    if (!mInputConverterQueue.empty()) {
         mInputConverterQueue.push(std::move(work));
         return;
     }
 
-    // If we have data to encode send it to the encoder. If conversion is required we will first
-    // convert the data to the requested pixel format.
     if (!work->input.buffers.empty()) {
-        C2ConstGraphicBlock inputBlock =
-                work->input.buffers.front()->data().graphicBlocks().front();
-        if (mInputFormatConverter) {
-            ALOGV("Converting input block (index: %" PRIu64 ")", index);
-            c2_status_t status =
-                    mInputFormatConverter->convertBlock(index, inputBlock, &inputBlock);
-            if (status != C2_OK) {
-                ALOGE("Failed to convert input block (index: %" PRIu64 ")", index);
-                reportError(status);
-                return;
-            }
-        } else {
-            // Android encoder framework reuses the same gpu buffers as
-            // inputs and doesn't call lock/unlock explicitly between writes.
-            // If there is format conversion, this is fine since we will
-            // read back what we've written first and then put it in another
-            // buffer. Whenever there is no format conversion, this causes
-            // sync issue on ARCVM since host side buffers never get updated.
-            // Fix this by explicitly calling lock/unlock before sending buffer
-            // to encoder.
-            const C2Handle* handle = inputBlock.handle();
-            uint32_t width, height, format, stride, generation, igbpSlot;
-            uint64_t usage, igbpId;
-            _UnwrapNativeCodec2GrallocMetadata(handle, &width, &height, &format, &usage, &stride,
-                                               &generation, &igbpId, &igbpSlot);
-            do {
-                if (!(usage & GRALLOC_USAGE_SW_WRITE_MASK)) break;
-                native_handle_t* gralloc_handle = UnwrapNativeCodec2GrallocHandle(handle);
-                if (nullptr == gralloc_handle) break;
-                sp<GraphicBuffer> buffer =
-                        new GraphicBuffer(gralloc_handle, GraphicBuffer::CLONE_HANDLE, width,
-                                          height, format, 1, usage, stride);
-                native_handle_delete(gralloc_handle);
-                void* pixels;
-                if (buffer->lock(GRALLOC_USAGE_SW_WRITE_OFTEN, &pixels)) break;
-                buffer->unlock();
-            } while (0);
-        }
-        if (!encode(inputBlock, index, timestamp)) {
+        if (!prepareAndEncode(work)) {
+            if (work) mInputConverterQueue.push(std::move(work));
             return;
         }
+        mWorkQueue.push_back(std::move(work));
+        if (endOfStream) mEncoder->drain();
+        return;
     }
 
-    mWorkQueue.push_back(std::move(work));
-    if (endOfStream) {
-        mEncoder->drain();
+    // An empty EOS work: done at once if nothing is in flight, otherwise after the drain.
+    if (mWorkQueue.empty()) {
+        work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+        reportWork(std::move(work));
+        return;
     }
+    mWorkQueue.push_back(std::move(work));
+    mEncoder->drain();
+}
+
+bool EncodeComponent::prepareAndEncode(std::unique_ptr<C2Work>& work) {
+    const uint64_t index = work->input.ordinal.frameIndex.peeku();
+    const int64_t timestamp = static_cast<int64_t>(work->input.ordinal.timestamp.peeku());
+    C2ConstGraphicBlock inputBlock = work->input.buffers.front()->data().graphicBlocks().front();
+
+    // The first frame decides how input gets to the device.
+    if (!mInputPathChosen) {
+        mInputConverter = EncodeInputConverter::create(
+                mEncoder->inputLayout(), mInterface->getInputVisibleSize(),
+                mEncoder->inputBufferCount());
+        if (!mInputConverter || !mInputConverter->choosePath(inputBlock)) {
+            ALOGE("Unsupported input buffer");
+            reportError(C2_BAD_VALUE);
+            work.reset();
+            return false;
+        }
+        mInputPathChosen = true;
+    }
+
+    if (!mInputConverter->isReady()) {
+        ALOGV("Waiting for a free conversion buffer (index: %" PRIu64 ")", index);
+        return false;
+    }
+
+    EncodeInputConverter::Frame frame;
+    c2_status_t status = mInputConverter->prepare(inputBlock, index, &frame);
+    if (status != C2_OK) {
+        ALOGE("Failed to prepare input (index: %" PRIu64 ")", index);
+        reportError(status);
+        work.reset();
+        return false;
+    }
+
+    if (!encode(frame.fd, frame.offset, index, timestamp)) {
+        mInputConverter->release(index);
+        work.reset();
+        return false;
+    }
+    return true;
 }
 
 void EncodeComponent::drainTask(drain_mode_t /*drainMode*/) {
@@ -570,7 +540,6 @@ void EncodeComponent::drainTask(drain_mode_t /*drainMode*/) {
 void EncodeComponent::onDrainDone(bool success) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(!mWorkQueue.empty());
 
     if (!success) {
         ALOGE("draining the encoder failed");
@@ -581,7 +550,7 @@ void EncodeComponent::onDrainDone(bool success) {
     // Find the first work item marked as EOS. This might not be the first item in the queue, as
     // previous buffers in the queue might still be waiting for their associated input buffers.
     auto it = std::find_if(
-            mWorkQueue.cbegin(), mWorkQueue.cend(), [](const std::unique_ptr<C2Work>& work) {
+            mWorkQueue.begin(), mWorkQueue.end(), [](const std::unique_ptr<C2Work>& work) {
                 return ((work->input.flags & C2FrameData::FLAG_END_OF_STREAM) &&
                         !(work->worklets.back()->output.flags & C2FrameData::FLAG_END_OF_STREAM));
             });
@@ -590,20 +559,20 @@ void EncodeComponent::onDrainDone(bool success) {
         return;
     }
 
-    // Mark the item in the output work queue as EOS done.
-    C2Work* eosWork = it->get();
-    eosWork->worklets.back()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
-
-    // Draining is done which means all buffers on the device output queue have been returned, but
-    // not all buffers on the device input queue might have been returned yet.
-    if ((eosWork != mWorkQueue.front().get()) || !isWorkDone(*eosWork)) {
-        ALOGV("Draining done, waiting for input buffers to be returned");
-        return;
+    // Every frame up to the EOS has come out of the encoder: frames without an output buffer
+    // were dropped by the rate control.
+    for (auto w = mWorkQueue.begin(); w != std::next(it); ++w) {
+        C2Work* work = w->get();
+        if (!work->input.buffers.empty() && work->worklets.front()->output.buffers.empty()) {
+            mDroppedFrames.insert(work->input.ordinal.frameIndex.peeku());
+        }
     }
 
+    // Mark the item in the output work queue as EOS done.
+    (*it)->worklets.back()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+
     ALOGV("Draining done");
-    reportWork(std::move(mWorkQueue.front()));
-    mWorkQueue.pop_front();
+    reportDoneWork();
 }
 
 void EncodeComponent::flushTask(::base::WaitableEvent* done,
@@ -644,7 +613,7 @@ bool EncodeComponent::updateEncodingParameters() {
     // framework doesn't offer a parameter to configure the peak bitrate, so we'll use a multiple of
     // the target bitrate here. The peak bitrate is only used if the bitrate mode is set to VBR.
     uint32_t bitrate = mInterface->getBitrate();
-    if (mBitrate != bitrate) {
+    if (mBitrate != bitrate && mBitrateMode != C2Config::BITRATE_IGNORE) {
         ALOG_ASSERT(bitrate > 0u);
         ALOGV("Setting bitrate to %u", bitrate);
         if (!mEncoder->setBitrate(bitrate)) {
@@ -652,19 +621,11 @@ bool EncodeComponent::updateEncodingParameters() {
             return false;
         }
         mBitrate = bitrate;
-
-        if (mBitrateMode == C2Config::BITRATE_VARIABLE) {
-            ALOGV("Setting peak bitrate to %u", bitrate * VideoEncoder::kPeakBitrateMultiplier);
-            // TODO(b/190336806): Our stack doesn't support dynamic peak bitrate changes yet, ignore
-            // errors for now.
-            mEncoder->setPeakBitrate(bitrate * VideoEncoder::kPeakBitrateMultiplier);
-        }
     }
 
-    // Ask device to change framerate if it's different from the currently configured framerate.
+    // Ask device to change framerate if the client changed it.
     uint32_t framerate = static_cast<uint32_t>(std::round(mInterface->getFramerate()));
-    if (mFramerate != framerate) {
-        ALOG_ASSERT(framerate > 0u);
+    if (framerate > 0 && mFramerate != framerate) {
         ALOGV("Setting framerate to %u", framerate);
         if (!mEncoder->setFramerate(framerate)) {
             ALOGE("Requesting framerate change failed");
@@ -674,105 +635,65 @@ bool EncodeComponent::updateEncodingParameters() {
         mFramerate = framerate;
     }
 
-    // Check whether an explicit key frame was requested, if so reset the key frame counter to
-    // immediately request a key frame.
+    // Per-frame requests: key frame, long-term references, frame QP. Each is cleared once taken.
     C2StreamRequestSyncFrameTuning::output requestKeyFrame;
-    c2_status_t status = mInterface->query({&requestKeyFrame}, {}, C2_DONT_BLOCK, nullptr);
-    if (status != C2_OK) {
-        ALOGE("Failed to query interface for key frame request (error code: %d)", status);
+    C2V4L2EncLtrTuning ltr;
+    C2V4L2EncFrameQpTuning frameQp;
+    std::vector<C2Param*> params = {&requestKeyFrame, &ltr, &frameQp};
+    c2_status_t status = mInterface->query(params, {}, C2_DONT_BLOCK, nullptr);
+    if (status != C2_OK && status != C2_BAD_INDEX) {
+        ALOGE("Failed to query interface for per-frame requests (error code: %d)", status);
         reportError(status);
         return false;
     }
-    if (requestKeyFrame.value == C2_TRUE) {
+    std::vector<C2Param*> resets;
+    if (requestKeyFrame && requestKeyFrame.value == C2_TRUE) {
         mEncoder->requestKeyframe();
         requestKeyFrame.value = C2_FALSE;
+        resets.push_back(&requestKeyFrame);
+    }
+    if (ltr && (ltr.markFrame >= 0 || ltr.useFrame >= 0)) {
+        if (ltr.markFrame >= 0) mEncoder->markLtr(static_cast<uint32_t>(ltr.markFrame));
+        if (ltr.useFrame >= 0) mEncoder->useLtr(static_cast<uint32_t>(ltr.useFrame));
+        ltr.markFrame = -1;
+        ltr.useFrame = -1;
+        resets.push_back(&ltr);
+    }
+    if (frameQp && frameQp.value > 0) {
+        mEncoder->setFrameQp(frameQp.value);
+        frameQp.value = 0;
+        resets.push_back(&frameQp);
+    }
+    if (!resets.empty()) {
         std::vector<std::unique_ptr<C2SettingResult>> failures;
-        status = mInterface->config({&requestKeyFrame}, C2_MAY_BLOCK, &failures);
+        status = mInterface->config(resets, C2_MAY_BLOCK, &failures);
         if (status != C2_OK) {
-            ALOGE("Failed to reset key frame request on interface (error code: %d)", status);
+            ALOGE("Failed to reset per-frame requests on interface (error code: %d)", status);
             reportError(status);
             return false;
         }
     }
 
-    C2Config::profile_t outputProfile = mInterface->getOutputProfile();
-    if (isH264Profile(outputProfile)) {
-        C2Config::level_t outputLevel = mInterface->getOutputLevel();
-        ui::Size inputSize = mInterface->getInputVisibleSize();
-        mMaxFramerate = maxFramerateForLevelH264(outputLevel, inputSize);
-    }
-
     return true;
 }
 
-bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t timestamp) {
+bool EncodeComponent::encode(int fd, uint32_t offset, uint64_t index, int64_t timestamp) {
     ATRACE_CALL();
-    ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
     ALOG_ASSERT(mEncoder);
 
-    ALOGV("Encoding input block (index: %" PRIu64 ", timestamp: %" PRId64 ", size: %dx%d)", index,
-          timestamp, block.width(), block.height());
-
-    // If this is the first input frame, determine the pixel format and layout.
-    if (mInputPixelFormat == VideoPixelFormat::UNKNOWN) {
-        ALOG_ASSERT(mInputLayout.empty());
-        VideoPixelFormat format = VideoPixelFormat::UNKNOWN;
-        std::optional<std::vector<VideoFramePlane>> inputLayout =
-                getVideoFrameLayout(block, &format);
-        if (!inputLayout) {
-            ALOGE("Failed to get input block's layout");
-            reportError(C2_CORRUPTED);
-            return false;
-        }
-        mInputPixelFormat = format;
-        mInputLayout = std::move(*inputLayout);
-    }
-
-    // Dynamically adjust framerate based on the frame's timestamp if required.
-    constexpr int64_t kMaxFramerateDiff = 5;
-    if (mLastFrameTime && (timestamp > *mLastFrameTime)) {
-        int64_t newFramerate = std::max(
-                static_cast<int64_t>(std::round(1000000.0 / (timestamp - *mLastFrameTime))),
-                static_cast<int64_t>(1LL));
-        // Clients using input surface may exceed the maximum allowed framerate for the given
-        // profile. One of such examples is android.media.codec.cts.MediaCodecTest#testAbruptStop.
-        // To mitigate that, value is clamped to the maximum framerate for the given level and
-        // current frame size.
-        // See: b/362902868
-        if (newFramerate > mMaxFramerate) {
-            ALOGW("Frames are coming too fast - new framerate (%" PRIi64
-                  ") would exceed the maximum value (%" PRIu32 ")",
-                  newFramerate, mMaxFramerate);
-            newFramerate = mMaxFramerate;
-        }
-
-        if (abs(mFramerate - newFramerate) > kMaxFramerateDiff) {
-            ALOGV("Adjusting framerate to %" PRId64 " based on frame timestamps", newFramerate);
-            mInterface->setFramerate(static_cast<uint32_t>(newFramerate));
-        }
-    }
-    mLastFrameTime = timestamp;
+    ALOGV("Encoding input (index: %" PRIu64 ", timestamp: %" PRId64 ", fd %d + %u)", index,
+          timestamp, fd, offset);
 
     // Update dynamic encoding parameters (bitrate, framerate, key frame) if requested.
     if (!updateEncodingParameters()) return false;
 
-    // Create an input frame from the graphic block.
-    std::unique_ptr<VideoEncoder::InputFrame> frame =
-            createInputFrame(block, mInputPixelFormat, mInputLayout, index, timestamp);
-    if (!frame) {
-        ALOGE("Failed to create video frame from input block (index: %" PRIu64
-              ", timestamp: %" PRId64 ")",
-              index, timestamp);
-        reportError(C2_CORRUPTED);
-        return false;
-    }
-
-    if (!mEncoder->encode(std::move(frame))) {
-        return false;
-    }
-
-    return true;
+    const VideoEncoder::InputLayout layout = mEncoder->inputLayout();
+    std::vector<VideoFramePlane> planes = {{layout.stride, offset, layout.sizeImage}};
+    auto frame = std::make_unique<VideoEncoder::InputFrame>(std::vector<int>{fd}, planes,
+                                                            VideoPixelFormat::NV12, index,
+                                                            timestamp);
+    return mEncoder->encode(std::move(frame));
 }
 
 void EncodeComponent::flush() {
@@ -781,6 +702,8 @@ void EncodeComponent::flush() {
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
 
     mEncoder->flush();
+    if (mInputConverter) mInputConverter->releaseAll();
+    mDroppedFrames.clear();
 
     // Report all queued work items as aborted.
     std::list<std::unique_ptr<C2Work>> abortedWorkItems;
@@ -793,10 +716,6 @@ void EncodeComponent::flush() {
     }
     while (!mWorkQueue.empty()) {
         std::unique_ptr<C2Work> work = std::move(mWorkQueue.front());
-        // Return buffer to the input format convertor if required.
-        if (mInputFormatConverter && work->input.buffers.empty()) {
-            mInputFormatConverter->returnBlock(work->input.ordinal.frameIndex.peeku());
-        }
         work->result = C2_NOT_FOUND;
         work->input.buffers.clear();
         abortedWorkItems.push_back(std::move(work));
@@ -842,29 +761,70 @@ void EncodeComponent::onInputBufferDone(uint64_t index) {
     LOG_ASSERT(!work->input.buffers.empty());
     work->input.buffers.front().reset();
 
-    // Return the block to the convertor if required. If we have buffers awaiting conversion, we can
-    // now attempt to convert and encode them again.
-    if (mInputFormatConverter) {
-        c2_status_t status = mInputFormatConverter->returnBlock(index);
-        if (status != C2_OK) {
-            reportError(status);
-            return;
-        }
-        while (!mInputConverterQueue.empty() && mInputFormatConverter->isReady()) {
-            std::unique_ptr<C2Work> work = std::move(mInputConverterQueue.front());
+    // Return the conversion buffer. Work waiting for one can go now.
+    if (mInputConverter) {
+        mInputConverter->release(index);
+        while (!mInputConverterQueue.empty() && mInputConverter->isReady()) {
+            std::unique_ptr<C2Work> next = std::move(mInputConverterQueue.front());
             mInputConverterQueue.pop();
-            queueTask(std::move(work));
+            const bool eos = next->input.flags & C2FrameData::FLAG_END_OF_STREAM;
+            if (next->input.buffers.empty()) {
+                // An empty EOS work that queued up behind a frame.
+                mWorkQueue.push_back(std::move(next));
+                mEncoder->drain();
+                continue;
+            }
+            if (!prepareAndEncode(next)) {
+                if (next) {
+                    mInputConverterQueue.push(std::move(next));
+                    // Keep the order: requeue at the front by rotating.
+                    for (size_t i = 1; i < mInputConverterQueue.size(); ++i) {
+                        mInputConverterQueue.push(std::move(mInputConverterQueue.front()));
+                        mInputConverterQueue.pop();
+                    }
+                }
+                break;
+            }
+            mWorkQueue.push_back(std::move(next));
+            if (eos) mEncoder->drain();
         }
     }
 
-    // Return all completed work items. The work item might have been waiting for it's input buffer
-    // to be returned, in which case we can report it as completed now. As input buffers are not
-    // necessarily returned in order we might be able to return multiple ready work items now.
-    while (!mWorkQueue.empty() && isWorkDone(*mWorkQueue.front())) {
-        reportWork(std::move(mWorkQueue.front()));
-        mWorkQueue.pop_front();
-    }
+    reportDoneWork();
 }
+
+namespace {
+// Length of the parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS) at the start of |data|, start
+// codes included; 0 if it does not start with one.
+size_t paramSetsLength(VideoCodec codec, const uint8_t* data, size_t size) {
+    // Offset of the start code at or after |from|, or |size|.
+    auto nextStartCode = [data, size](size_t from) {
+        for (size_t i = from; i + 2 < size; ++i) {
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+                return (i > 0 && data[i - 1] == 0) ? i - 1 : i;
+            }
+        }
+        return size;
+    };
+    size_t pos = nextStartCode(0);
+    if (pos != 0) return 0;
+    while (pos < size) {
+        const size_t nal = pos + (data[pos + 2] == 1 ? 3 : 4);
+        if (nal >= size) return 0;
+        bool ps;
+        if (codec == VideoCodec::HEVC) {
+            const uint8_t type = (data[nal] >> 1) & 0x3f;
+            ps = type >= 32 && type <= 34;
+        } else {
+            const uint8_t type = data[nal] & 0x1f;
+            ps = type == 7 || type == 8;
+        }
+        if (!ps) return pos;  // the first other NAL ends the parameter sets
+        pos = nextStartCode(nal + 1);
+    }
+    return 0;
+}
+}  // namespace
 
 void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, bool keyFrame,
                                          std::unique_ptr<BitstreamBuffer> buffer) {
@@ -873,40 +833,48 @@ void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, boo
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
     ALOG_ASSERT(buffer->dmabuf);
 
-    C2ConstLinearBlock constBlock =
-            buffer->dmabuf->share(buffer->dmabuf->offset(), dataSize, C2Fence());
-
-    // If no CSD (content-specific-data, e.g. SPS for H.264) has been submitted yet, we expect this
-    // output block to contain CSD. We only submit the CSD once, even if it's attached to each key
-    // frame.
-    if (mExtractCSD) {
-        ALOGV("No CSD submitted yet, extracting CSD");
-        std::unique_ptr<C2StreamInitDataInfo::output> csd;
-        C2ReadView view = constBlock.map().get();
-        if (!extractCSDInfo(&csd, view.data(), view.capacity())) {
-            ALOGE("Failed to extract CSD");
-            reportError(C2_CORRUPTED);
-            return;
-        }
-
-        // Attach the CSD to the first item in our output work queue.
-        LOG_ASSERT(!mWorkQueue.empty());
-        C2Work* work = mWorkQueue.front().get();
-        work->worklets.front()->output.configUpdate.push_back(std::move(csd));
-        mExtractCSD = false;
-    }
-
     // Get the work item associated with the timestamp.
     C2Work* work = getWorkByTimestamp(timestamp);
     if (!work) {
-        // It's possible we got an empty CSD request with timestamp 0, which we currently just
-        // discard.
-        if (timestamp != 0) {
-            reportError(C2_CORRUPTED);
-        }
+        ALOGW("No work for output timestamp %" PRId64 " (size %zu); dropped", timestamp, dataSize);
         return;
     }
 
+    // Without B frames, output comes in input order: earlier frames still without output were
+    // dropped by the encoder.
+    if (!mReorder) {
+        for (auto& w : mWorkQueue) {
+            if (w.get() == work) break;
+            if (!w->input.buffers.empty() && w->worklets.front()->output.buffers.empty()) {
+                ALOGW("Frame %" PRIu64 " was dropped by the encoder",
+                      w->input.ordinal.frameIndex.peeku());
+                mDroppedFrames.insert(w->input.ordinal.frameIndex.peeku());
+            }
+        }
+    }
+
+    size_t offset = buffer->dmabuf->offset();
+    size_t size = dataSize;
+    // The codec config (parameter sets) leads the first key frame: hand it to the framework as
+    // CSD and drop it from the frame, as the QTI encoders deliver it.
+    if (mExtractCSD && keyFrame) {
+        C2ConstLinearBlock whole = buffer->dmabuf->share(offset, dataSize, C2Fence());
+        C2ReadView view = whole.map().get();
+        size_t csdSize = paramSetsLength(mInterface->getCodec(), view.data(), view.capacity());
+        if (csdSize > 0 && csdSize < dataSize) {
+            auto csd = C2StreamInitDataInfo::output::AllocUnique(csdSize, 0u);
+            memcpy(csd->m.value, view.data(), csdSize);
+            work->worklets.front()->output.configUpdate.push_back(std::move(csd));
+            offset += csdSize;
+            size -= csdSize;
+            mExtractCSD = false;
+            ALOGV("Codec config: %zu bytes", csdSize);
+        } else {
+            ALOGW("First key frame has no parameter sets");
+        }
+    }
+
+    C2ConstLinearBlock constBlock = buffer->dmabuf->share(offset, size, C2Fence());
     std::shared_ptr<C2Buffer> linearBuffer = C2Buffer::CreateLinearBuffer(std::move(constBlock));
     if (!linearBuffer) {
         ALOGE("Failed to create linear buffer from block");
@@ -920,12 +888,23 @@ void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, boo
     }
     work->worklets.front()->output.buffers.emplace_back(std::move(linearBuffer));
 
-    // We can report the work item as completed if its associated input buffer has also been
-    // released. As output buffers are not necessarily returned in order we might be able to return
-    // multiple ready work items now.
-    while (!mWorkQueue.empty() && isWorkDone(*mWorkQueue.front())) {
-        reportWork(std::move(mWorkQueue.front()));
-        mWorkQueue.pop_front();
+    reportDoneWork();
+}
+
+void EncodeComponent::reportDoneWork() {
+    // In order. With B frames, outputs come in decode order: a finished frame does not wait for
+    // the frames before it, but nothing overtakes an EOS.
+    auto it = mWorkQueue.begin();
+    while (it != mWorkQueue.end()) {
+        if (isWorkDone(**it)) {
+            std::unique_ptr<C2Work> work = std::move(*it);
+            it = mWorkQueue.erase(it);
+            mDroppedFrames.erase(work->input.ordinal.frameIndex.peeku());
+            reportWork(std::move(work));
+            continue;
+        }
+        if (!mReorder || ((*it)->input.flags & C2FrameData::FLAG_END_OF_STREAM)) break;
+        ++it;
     }
 }
 
@@ -949,12 +928,11 @@ C2Work* EncodeComponent::getWorkByTimestamp(int64_t timestamp) {
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
     ALOG_ASSERT(timestamp >= 0);
 
-    // Find the work with specified timestamp by looping over the output work queue. This should be
-    // very fast as the output work queue will never be longer then a few items. Ignore empty work
-    // items that are marked as EOS, as their timestamp might clash with other work items.
+    // Find the frame with this timestamp still waiting for its output. Empty EOS work items carry
+    // no frame and are skipped, as their timestamp might clash with other work items.
     auto it = std::find_if(
             mWorkQueue.begin(), mWorkQueue.end(), [timestamp](const std::unique_ptr<C2Work>& w) {
-                return !(w->input.flags & C2FrameData::FLAG_END_OF_STREAM) &&
+                return !w->input.buffers.empty() && w->worklets.front()->output.buffers.empty() &&
                        w->input.ordinal.timestamp.peeku() == static_cast<uint64_t>(timestamp);
             });
     if (it == mWorkQueue.end()) {
@@ -965,7 +943,6 @@ C2Work* EncodeComponent::getWorkByTimestamp(int64_t timestamp) {
 }
 
 bool EncodeComponent::isWorkDone(const C2Work& work) const {
-    ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
 
     if ((work.input.flags & C2FrameData::FLAG_END_OF_STREAM) &&
@@ -981,8 +958,10 @@ bool EncodeComponent::isWorkDone(const C2Work& work) const {
         return false;
     }
 
-    // If the work item had an input buffer to be encoded, it should have an output buffer set.
-    if (!work.input.buffers.empty() && work.worklets.front()->output.buffers.empty()) {
+    // If the work item had an input buffer to be encoded, it should have an output buffer set,
+    // unless the encoder dropped the frame.
+    if (!work.input.buffers.empty() && work.worklets.front()->output.buffers.empty() &&
+        mDroppedFrames.count(work.input.ordinal.frameIndex.peeku()) == 0) {
         ALOGV("Output buffer associated with work item %" PRIu64 " not returned yet",
               work.input.ordinal.frameIndex.peeku());
         return false;

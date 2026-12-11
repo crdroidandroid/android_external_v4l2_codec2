@@ -22,6 +22,7 @@ cc_library {
         "DecodeComponent.cpp",
         "DecodeInterface.cpp",
         "EncodeComponent.cpp",
+        "EncodeInputConverter.cpp",
         "EncodeInterface.cpp",
         "VideoDecoder.cpp",
         "VideoEncoder.cpp",
@@ -46,6 +47,9 @@ cc_library {
         "libui",
         "libnativewindow",
         "libv4l2_codec2_common",
+    ],
+    static_libs: [
+        "libyuv_static",
     ],
 
     cflags: [

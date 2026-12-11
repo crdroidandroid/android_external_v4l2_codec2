@@ -7,8 +7,10 @@
 
 #include <stdint.h>
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include <C2Config.h>
 #include <base/callback.h>
 #include <ui/Size.h>
 
@@ -20,11 +22,68 @@ namespace android {
 
 struct BitstreamBuffer;
 
+// Everything an encoder session is configured with when it starts. Fields left at their defaults
+// are not sent to the device, so the driver keeps its own default for them.
+struct EncoderConfig {
+    C2Config::profile_t profile = C2Config::PROFILE_UNUSED;
+    C2Config::level_t level = C2Config::LEVEL_UNUSED;
+    ui::Size visibleSize;
+    float frameRate = 30.0f;
+    // Frames per key frame period: 0 = only the first frame, 1 = all intra.
+    uint32_t keyFramePeriod = 0;
+    C2Config::bitrate_mode_t bitrateMode = C2Config::BITRATE_VARIABLE;
+    uint32_t bitrate = 0;
+    std::optional<uint32_t> peakBitrate;
+    // Constant quality (0-100), used with BITRATE_IGNORE.
+    uint32_t quality = 80;
+    // Parameter sets in front of every sync frame, not only the first.
+    bool prependHeaders = false;
+    // Cyclic intra refresh: a full refresh every |intraRefreshPeriod| frames (0 = off).
+    uint32_t intraRefreshPeriod = 0;
+    // QP bounds: -1 = not set.
+    int32_t minQpI = -1, maxQpI = -1, minQpP = -1, maxQpP = -1, minQpB = -1, maxQpB = -1;
+    // Initial QPs: -1 = not set.
+    int32_t initQpI = -1, initQpP = -1, initQpB = -1;
+    // B frames between reference frames (0 = none).
+    uint32_t bFrames = 0;
+    // Temporal layers (hierarchical P), 0 or 1 = off.
+    uint32_t temporalLayers = 0;
+    // Per-layer share of the bitrate, in percent of the total, for |temporalLayers| layers.
+    std::vector<float> layerBitrateRatios;
+    // Long-term reference frames, 0 = off.
+    uint32_t ltrCount = 0;
+    // VUI colour description, C2Color values; UNSPECIFIED fields are left out.
+    uint32_t colorRange = 0, colorPrimaries = 0, colorTransfer = 0, colorMatrix = 0;
+    // Clockwise rotation of the input in degrees (0, 90, 180, 270) and mirroring.
+    int32_t rotation = 0;
+    bool hFlip = false, vFlip = false;
+    bool lowLatency = false;
+    // Slices: 0 = one slice per picture; mode 1 = |sliceSize| macroblocks, 2 = |sliceSize| bytes.
+    uint32_t sliceMode = 0, sliceSize = 0;
+    // H.264 entropy coding: -1 = driver default, 0 = CAVLC, 1 = CABAC.
+    int32_t entropyMode = -1;
+    // VBV/HRD buffer in milliseconds, 0 = driver default.
+    uint32_t vbvDelayMs = 0;
+    // Image grid (HEIC tiles), 0 = off.
+    uint32_t gridSize = 0;
+    // Operating rate in frames per second, 0 = follow the frame rate.
+    float operatingRate = 0.0f;
+    // Real-time priority (0) or best effort (1); -1 = driver default.
+    int32_t priority = -1;
+};
+
 class VideoEncoder {
 public:
     // Number of buffers on component delays.
     static constexpr size_t kInputBufferCount = 2;
     static constexpr size_t kOutputBufferCount = 2;
+    // The device's input buffer layout: a single plane of |sizeImage| bytes, luma |stride| bytes
+    // wide and |scanlines| rows high, followed by interleaved chroma at |stride| * |scanlines|.
+    struct InputLayout {
+        uint32_t stride = 0;
+        uint32_t scanlines = 0;
+        uint32_t sizeImage = 0;
+    };
     static constexpr VideoPixelFormat kInputPixelFormat = VideoPixelFormat::NV12;
 
     // The peak bitrate in function of the target bitrate, used when the bitrate mode is VBR.
@@ -58,6 +117,8 @@ public:
             ::base::RepeatingCallback<void(uint32_t, std::unique_ptr<BitstreamBuffer>* buffer)>;
     // TODO(dstaessens): Change callbacks to OnceCallback provided when requesting encode/drain.
     using InputBufferDoneCB = ::base::RepeatingCallback<void(uint64_t)>;
+    // (data size, timestamp, key frame, buffer). A zero data size returns a buffer that holds no
+    // frame (a frame the rate control dropped).
     using OutputBufferDoneCB = ::base::RepeatingCallback<void(
             size_t, int64_t, bool, std::unique_ptr<BitstreamBuffer> buffer)>;
     using DrainDoneCB = ::base::RepeatingCallback<void(bool)>;
@@ -82,6 +143,15 @@ public:
     virtual bool setFramerate(uint32_t framerate) = 0;
     // Request the next frame encoded to be a key frame, will affect the next non-processed frame.
     virtual void requestKeyframe() = 0;
+    // Mark the next frame as long-term reference |id|, or encode it from reference |id|.
+    virtual void markLtr(uint32_t /*id*/) {}
+    virtual void useLtr(uint32_t /*idMask*/) {}
+    // Encode the next frame at a fixed QP (rate control off for that frame).
+    virtual void setFrameQp(int32_t /*qp*/) {}
+    // The layout input frames must have to be encoded without a copy.
+    virtual InputLayout inputLayout() const { return {}; }
+    // Number of buffers the device input queue holds.
+    virtual size_t inputBufferCount() const { return kInputBufferCount; }
 
     virtual VideoPixelFormat inputFormat() const = 0;
     virtual const ui::Size& visibleSize() const = 0;

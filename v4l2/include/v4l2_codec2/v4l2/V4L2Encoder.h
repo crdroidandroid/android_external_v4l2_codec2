@@ -27,13 +27,13 @@ class V4L2Queue;
 
 class V4L2Encoder : public VideoEncoder {
 public:
+    // Creates an encoder for |config|. On failure |status| says why: C2_NO_MEMORY when the device
+    // has no room for another session, C2_BAD_VALUE for a configuration it cannot encode.
     static std::unique_ptr<VideoEncoder> create(
-            C2Config::profile_t profile, std::optional<uint8_t> level, const ui::Size& visibleSize,
-            uint32_t stride, uint32_t keyFramePeriod, C2Config::bitrate_mode_t bitrateMode,
-            uint32_t bitrate, std::optional<uint32_t> peakBitrate,
-            FetchOutputBufferCB fetchOutputBufferCb, InputBufferDoneCB inputBufferDoneCb,
-            OutputBufferDoneCB outputBufferDoneCb, DrainDoneCB drainDoneCb, ErrorCB errorCb,
-            scoped_refptr<::base::SequencedTaskRunner> taskRunner);
+            const EncoderConfig& config, FetchOutputBufferCB fetchOutputBufferCb,
+            InputBufferDoneCB inputBufferDoneCb, OutputBufferDoneCB outputBufferDoneCb,
+            DrainDoneCB drainDoneCb, ErrorCB errorCb,
+            scoped_refptr<::base::SequencedTaskRunner> taskRunner, c2_status_t* status);
     ~V4L2Encoder() override;
 
     bool encode(std::unique_ptr<InputFrame> frame) override;
@@ -44,6 +44,11 @@ public:
     bool setPeakBitrate(uint32_t peakBitrate) override;
     bool setFramerate(uint32_t framerate) override;
     void requestKeyframe() override;
+    void markLtr(uint32_t id) override;
+    void useLtr(uint32_t idMask) override;
+    void setFrameQp(int32_t qp) override;
+    InputLayout inputLayout() const override { return mDeviceInputLayout; }
+    size_t inputBufferCount() const override { return mInputBufferCount; }
 
     VideoPixelFormat inputFormat() const override;
     const ui::Size& visibleSize() const override { return mVisibleSize; }
@@ -76,11 +81,8 @@ private:
                 FetchOutputBufferCB fetchOutputBufferCb, InputBufferDoneCB mInputBufferDoneCb,
                 OutputBufferDoneCB mOutputBufferDoneCb, DrainDoneCB drainDoneCb, ErrorCB errorCb);
 
-    // Initialize the V4L2 encoder for specified parameters.
-    bool initialize(C2Config::profile_t outputProfile, std::optional<uint8_t> level,
-                    const ui::Size& visibleSize, uint32_t stride, uint32_t keyFramePeriod,
-                    C2Config::bitrate_mode_t bitrateMode, uint32_t bitrate,
-                    std::optional<uint32_t> peakBitrate);
+    // Initialize the V4L2 encoder for |config|.
+    bool initialize(const EncoderConfig& config, c2_status_t* status);
 
     // Handle the next encode request on the queue.
     void handleEncodeRequest();
@@ -92,17 +94,15 @@ private:
     void onDrainDone(bool done);
 
     // Configure input format on the V4L2 device.
-    bool configureInputFormat(VideoPixelFormat inputFormat, uint32_t stride);
+    bool configureInputFormat();
     // Configure output format on the V4L2 device.
     bool configureOutputFormat(C2Config::profile_t outputProfile);
-    // Configure required and optional controls on the V4L2 device.
-    bool configureDevice(C2Config::profile_t outputProfile,
-                         std::optional<const uint8_t> outputH264Level);
-    // Configure required and optional H.264 controls on the V4L2 device.
-    bool configureH264(C2Config::profile_t outputProfile,
-                       std::optional<const uint8_t> outputH264Level);
-    // Configure the specified bitrate mode on the V4L2 device.
-    bool configureBitrateMode(C2Config::bitrate_mode_t bitrateMode);
+    // Configure the session controls for |config| on the V4L2 device.
+    bool configureDevice(const EncoderConfig& config);
+    // Set one control. Required controls fail the session, others are only logged.
+    bool setCtrl(uint32_t id, int32_t value, bool required = false);
+    // Number of buffers the device asks for on a queue (V4L2_CID_MIN_BUFFERS_FOR_*).
+    size_t minBuffers(uint32_t ctrlId, size_t fallback);
 
     // Attempt to start the V4L2 device poller.
     bool startDevicePoll();
@@ -155,16 +155,16 @@ private:
     // Required output buffer byte size.
     uint32_t mOutputBufferSize = 0;
 
-    // How often we want to request the V4L2 device to create a key frame.
-    uint32_t mKeyFramePeriod = 0;
-    // Key frame counter, a key frame will be requested each time it reaches zero.
-    uint32_t mKeyFrameCounter = 0;
+    // The codec being encoded.
+    C2Config::profile_t mProfile = C2Config::PROFILE_UNUSED;
+    // The input layout the device reads (from G_FMT).
+    InputLayout mDeviceInputLayout;
+    // Buffer counts of the device queues.
+    size_t mInputBufferCount = kInputBufferCount;
+    size_t mOutputBufferCount = kOutputBufferCount;
+    // A key frame was requested for the next frame.
+    bool mKeyFrameRequested = false;
 
-    // Whether we need to manually cache and prepend SPS and PPS to IDR frames.
-    bool mInjectParamsBeforeIDR = false;
-    // The latest cached SPS and PPS (without H.264 start code).
-    std::vector<uint8_t> mCachedSPS;
-    std::vector<uint8_t> mCachedPPS;
 
     // The V4L2 device and associated queues used to interact with the device.
     scoped_refptr<V4L2Device> mDevice;

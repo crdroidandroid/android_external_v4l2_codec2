@@ -7,7 +7,10 @@
 
 #include <v4l2_codec2/v4l2/V4L2Encoder.h>
 
+#include <errno.h>
 #include <stdint.h>
+
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -26,46 +29,150 @@ namespace android {
 
 namespace {
 
-// The maximum size for output buffer, which is chosen empirically for a 1080p video.
-constexpr size_t kMaxBitstreamBufferSizeInBytes = 2 * 1024 * 1024;  // 2MB
-// The frame size for 1080p (FHD) video in pixels.
-constexpr int k1080PSizeInPixels = 1920 * 1080;
-// The frame size for 1440p (QHD) video in pixels.
-constexpr int k1440PSizeInPixels = 2560 * 1440;
-
-// Use quadruple size of kMaxBitstreamBufferSizeInBytes when the input frame size is larger than
-// 1440p, double if larger than 1080p. This is chosen empirically for some 4k encoding use cases and
-// the Android CTS VideoEncoderTest (crbug.com/927284).
-size_t GetMaxOutputBufferSize(const ui::Size& size) {
-    if (getArea(size) > k1440PSizeInPixels) return kMaxBitstreamBufferSizeInBytes * 4;
-    if (getArea(size) > k1080PSizeInPixels) return kMaxBitstreamBufferSizeInBytes * 2;
-    return kMaxBitstreamBufferSizeInBytes;
-}
-
 // Define V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR control code if not present in header files.
 #ifndef V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR
 #define V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR (V4L2_CID_MPEG_BASE + 644)
 #endif
 
+// Controls of the Qualcomm video driver (msm_vidc_utils.h), passed through by its standard node.
+constexpr uint32_t kVidcBase = V4L2_CTRL_CLASS_MPEG | 0x2000;
+constexpr uint32_t kVidcIntraRefreshRandom = kVidcBase + 13;
+constexpr uint32_t kVidcLtrCount = kVidcBase + 27;
+constexpr uint32_t kVidcUseLtrFrame = kVidcBase + 28;
+constexpr uint32_t kVidcMarkLtrFrame = kVidcBase + 29;
+constexpr uint32_t kVidcPriority = kVidcBase + 52;
+constexpr uint32_t kVidcOperatingRate = kVidcBase + 53;
+constexpr uint32_t kVidcLowLatency = kVidcBase + 56;
+constexpr uint32_t kVidcColorSpace = kVidcBase + 60;
+constexpr uint32_t kVidcFullRange = kVidcBase + 61;
+constexpr uint32_t kVidcTransferChars = kVidcBase + 62;
+constexpr uint32_t kVidcMatrixCoeffs = kVidcBase + 63;
+constexpr uint32_t kVidcImgGridSize = kVidcBase + 117;
+constexpr uint32_t kVidcCompressionQuality = kVidcBase + 118;
+constexpr uint32_t kVidcMaxHierCodingLayer = kVidcBase + 120;
+// The driver's rate control modes: its CQ is not the upstream V4L2 value (2 is CBR_VFR here).
+constexpr int32_t kVidcRcVbr = 0;
+constexpr int32_t kVidcRcCbr = 1;
+constexpr int32_t kVidcRcCq = 5;
+
+#ifndef V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP
+#define V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP (V4L2_CID_CODEC_BASE + 600)
+#define V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP (V4L2_CID_CODEC_BASE + 601)
+#define V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP (V4L2_CID_CODEC_BASE + 602)
+#define V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP (V4L2_CID_CODEC_BASE + 603)
+#define V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP (V4L2_CID_CODEC_BASE + 604)
+#endif
+#ifndef V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH
+#define V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH 17
+#endif
+
+// Bitstream buffers: the device's sizeimage, at least this much per pixel of the frame.
+size_t minOutputBufferSize(const ui::Size& size) {
+    const size_t pixels = static_cast<size_t>(size.width) * size.height;
+    return std::max<size_t>(pixels * 3 / 2 / 2, 512 * 1024);
+}
+
+bool isH264(C2Config::profile_t p) {
+    return p >= C2Config::PROFILE_AVC_BASELINE &&
+           p <= C2Config::PROFILE_AVC_ENHANCED_MULTIVIEW_DEPTH_HIGH;
+}
+bool isHevc(C2Config::profile_t p) {
+    return p >= C2Config::PROFILE_HEVC_MAIN && p <= C2Config::PROFILE_HEVC_3D_MAIN;
+}
+bool isVp8(C2Config::profile_t p) {
+    return p >= C2Config::PROFILE_VP8_0 && p <= C2Config::PROFILE_VP8_3;
+}
+
+int32_t h264Profile(C2Config::profile_t p) {
+    if (p == C2Config::PROFILE_AVC_CONSTRAINED_HIGH)
+        return V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH;
+    return V4L2Device::c2ProfileToV4L2H264Profile(p);
+}
+
+int32_t h264Level(C2Config::level_t l) {
+    if (l < C2Config::LEVEL_AVC_1 || l > C2Config::LEVEL_AVC_5_2) return -1;
+    return V4L2_MPEG_VIDEO_H264_LEVEL_1_0 + (l - C2Config::LEVEL_AVC_1);
+}
+
+int32_t hevcProfile(C2Config::profile_t p) {
+    switch (p) {
+    case C2Config::PROFILE_HEVC_MAIN:
+        return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
+    case C2Config::PROFILE_HEVC_MAIN_STILL:
+        return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE;
+    case C2Config::PROFILE_HEVC_MAIN_10:
+        return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+    default:
+        return -1;
+    }
+}
+
+// Level and tier (0 main, 1 high).
+std::pair<int32_t, int32_t> hevcLevel(C2Config::level_t l) {
+    if (l >= C2Config::LEVEL_HEVC_MAIN_1 && l <= C2Config::LEVEL_HEVC_MAIN_6_2)
+        return {V4L2_MPEG_VIDEO_HEVC_LEVEL_1 + (l - C2Config::LEVEL_HEVC_MAIN_1), 0};
+    if (l >= C2Config::LEVEL_HEVC_HIGH_4 && l <= C2Config::LEVEL_HEVC_HIGH_6_2)
+        return {V4L2_MPEG_VIDEO_HEVC_LEVEL_4 + (l - C2Config::LEVEL_HEVC_HIGH_4), 1};
+    return {-1, 0};
+}
+
+// C2Color (= ColorAspects) values to the ISO/IEC 23001-8 codes the VUI carries.
+int32_t isoPrimaries(uint32_t p) {
+    static const int32_t kIso[] = {2, 1, 4, 5, 6, 8, 9, 11, 12, 22};
+    return p < sizeof(kIso) / sizeof(kIso[0]) ? kIso[p] : 2;
+}
+int32_t isoTransfer(uint32_t t) {
+    switch (t) {
+    case C2Color::TRANSFER_LINEAR: return 8;
+    case C2Color::TRANSFER_SRGB: return 13;
+    case C2Color::TRANSFER_170M: return 6;
+    case C2Color::TRANSFER_GAMMA22: return 4;
+    case C2Color::TRANSFER_GAMMA28: return 5;
+    case C2Color::TRANSFER_ST2084: return 16;
+    case C2Color::TRANSFER_HLG: return 18;
+    case C2Color::TRANSFER_240M: return 7;
+    case C2Color::TRANSFER_XVYCC: return 11;
+    case C2Color::TRANSFER_BT1361: return 12;
+    case C2Color::TRANSFER_ST428: return 17;
+    default: return 2;
+    }
+}
+int32_t isoMatrix(uint32_t m) {
+    switch (m) {
+    case C2Color::MATRIX_BT709: return 1;
+    case C2Color::MATRIX_FCC47_73_682: return 4;
+    case C2Color::MATRIX_BT601: return 6;
+    case C2Color::MATRIX_240M: return 7;
+    case C2Color::MATRIX_BT2020: return 9;
+    case C2Color::MATRIX_BT2020_CONSTANT: return 10;
+    default: return 2;
+    }
+}
+
+c2_status_t errnoToStatus(int err) {
+    // ENOTSUPP (524): the driver refuses a session over its load or count limits.
+    return (err == ENOMEM || err == EBUSY || err == 524) ? C2_NO_MEMORY : C2_CORRUPTED;
+}
+
 }  // namespace
 
 // static
 std::unique_ptr<VideoEncoder> V4L2Encoder::create(
-        C2Config::profile_t outputProfile, std::optional<uint8_t> level,
-        const ui::Size& visibleSize, uint32_t stride, uint32_t keyFramePeriod,
-        C2Config::bitrate_mode_t bitrateMode, uint32_t bitrate, std::optional<uint32_t> peakBitrate,
-        FetchOutputBufferCB fetchOutputBufferCb, InputBufferDoneCB inputBufferDoneCb,
-        OutputBufferDoneCB outputBufferDoneCb, DrainDoneCB drainDoneCb, ErrorCB errorCb,
-        scoped_refptr<::base::SequencedTaskRunner> taskRunner) {
+        const EncoderConfig& config, FetchOutputBufferCB fetchOutputBufferCb,
+        InputBufferDoneCB inputBufferDoneCb, OutputBufferDoneCB outputBufferDoneCb,
+        DrainDoneCB drainDoneCb, ErrorCB errorCb,
+        scoped_refptr<::base::SequencedTaskRunner> taskRunner, c2_status_t* status) {
     ALOGV("%s()", __func__);
 
     std::unique_ptr<V4L2Encoder> encoder = ::base::WrapUnique<V4L2Encoder>(new V4L2Encoder(
             std::move(taskRunner), std::move(fetchOutputBufferCb), std::move(inputBufferDoneCb),
             std::move(outputBufferDoneCb), std::move(drainDoneCb), std::move(errorCb)));
-    if (!encoder->initialize(outputProfile, level, visibleSize, stride, keyFramePeriod, bitrateMode,
-                             bitrate, peakBitrate)) {
+    c2_status_t result = C2_CORRUPTED;
+    if (!encoder->initialize(config, &result)) {
+        if (status) *status = result;
         return nullptr;
     }
+    if (status) *status = C2_OK;
     return encoder;
 }
 
@@ -200,30 +307,59 @@ void V4L2Encoder::requestKeyframe() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
-    mKeyFrameCounter = 0;
+    mKeyFrameRequested = true;
+}
+
+void V4L2Encoder::markLtr(uint32_t id) {
+    setCtrl(kVidcMarkLtrFrame, static_cast<int32_t>(id));
+}
+
+void V4L2Encoder::useLtr(uint32_t idMask) {
+    setCtrl(kVidcUseLtrFrame, static_cast<int32_t>(idMask));
+}
+
+void V4L2Encoder::setFrameQp(int32_t qp) {
+    setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, qp);
 }
 
 VideoPixelFormat V4L2Encoder::inputFormat() const {
     return mInputLayout ? mInputLayout.value().mFormat : VideoPixelFormat::UNKNOWN;
 }
 
-bool V4L2Encoder::initialize(C2Config::profile_t outputProfile, std::optional<uint8_t> level,
-                             const ui::Size& visibleSize, uint32_t stride, uint32_t keyFramePeriod,
-                             C2Config::bitrate_mode_t bitrateMode, uint32_t bitrate,
-                             std::optional<uint32_t> peakBitrate) {
+bool V4L2Encoder::setCtrl(uint32_t id, int32_t value, bool required) {
+    if (mDevice->setExtCtrls(V4L2_CTRL_ID2WHICH(id), {V4L2ExtCtrl(id, value)})) {
+        ALOGV("control %#x = %d", id, value);
+        return true;
+    }
+    if (required) {
+        ALOGE("Setting control %#x to %d failed (errno %d)", id, value, errno);
+    } else {
+        ALOGW("Setting control %#x to %d failed (errno %d), ignored", id, value, errno);
+    }
+    return false;
+}
+
+size_t V4L2Encoder::minBuffers(uint32_t ctrlId, size_t fallback) {
+    struct v4l2_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = ctrlId;
+    if (mDevice->ioctl(VIDIOC_G_CTRL, &ctrl) != 0 || ctrl.value <= 0) return fallback;
+    return std::max<size_t>(fallback, static_cast<size_t>(ctrl.value));
+}
+
+bool V4L2Encoder::initialize(const EncoderConfig& config, c2_status_t* status) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(keyFramePeriod > 0);
 
-    mVisibleSize = visibleSize;
-    mKeyFramePeriod = keyFramePeriod;
-    mKeyFrameCounter = 0;
+    mVisibleSize = config.visibleSize;
+    mProfile = config.profile;
+    mKeyFrameRequested = false;
+    *status = C2_CORRUPTED;
 
-    // Open the V4L2 device for encoding to the requested output format.
-    // TODO(dstaessens): Avoid conversion to VideoCodecProfile and use C2Config::profile_t directly.
-    uint32_t outputPixelFormat = V4L2Device::c2ProfileToV4L2PixFmt(outputProfile, false);
+    uint32_t outputPixelFormat = V4L2Device::c2ProfileToV4L2PixFmt(config.profile, false);
     if (!outputPixelFormat) {
-        ALOGE("Invalid output profile %s", profileToString(outputProfile));
+        ALOGE("Invalid output profile %s", profileToString(config.profile));
+        *status = C2_BAD_VALUE;
         return false;
     }
 
@@ -234,13 +370,12 @@ bool V4L2Encoder::initialize(C2Config::profile_t outputProfile, std::optional<ui
     }
 
     if (!mDevice->open(V4L2Device::Type::kEncoder, outputPixelFormat)) {
-        ALOGE("Failed to open device for profile %s (%s)", profileToString(outputProfile),
-              fourccToString(outputPixelFormat).c_str());
+        ALOGE("Failed to open device for profile %s (%s): errno %d",
+              profileToString(config.profile), fourccToString(outputPixelFormat).c_str(), errno);
+        *status = errnoToStatus(errno);
         return false;
     }
 
-    // Make sure the device has all required capabilities (multi-planar Memory-To-Memory and
-    // streaming I/O), and whether flushing is supported.
     if (!mDevice->hasCapabilities(V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING)) {
         ALOGE("Device doesn't have the required capabilities");
         return false;
@@ -250,7 +385,6 @@ bool V4L2Encoder::initialize(C2Config::profile_t outputProfile, std::optional<ui
         return false;
     }
 
-    // Get input/output queues so we can send encode request to the device and get back the results.
     mInputQueue = mDevice->getQueue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
     mOutputQueue = mDevice->getQueue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
     if (!mInputQueue || !mOutputQueue) {
@@ -258,28 +392,38 @@ bool V4L2Encoder::initialize(C2Config::profile_t outputProfile, std::optional<ui
         return false;
     }
 
-    // Configure the requested bitrate mode and bitrate on the device.
-    if (!configureBitrateMode(bitrateMode) || !setBitrate(bitrate)) return false;
+    // The coded format first: it decides what the input queue accepts.
+    if (!configureOutputFormat(config.profile)) {
+        *status = errnoToStatus(errno);
+        return false;
+    }
+    if (!configureInputFormat()) {
+        *status = errnoToStatus(errno);
+        return false;
+    }
 
-    // If the bitrate mode is VBR we also need to configure the peak bitrate on the device.
-    if ((bitrateMode == C2Config::BITRATE_VARIABLE) && !setPeakBitrate(*peakBitrate)) return false;
+    // Session controls before the buffers: some of them size the buffers.
+    if (!configureDevice(config)) {
+        *status = C2_BAD_VALUE;
+        return false;
+    }
+    if (!setFramerate(std::max(1u, static_cast<uint32_t>(config.frameRate + 0.5f)))) return false;
 
-    // First try to configure the specified output format, as changing the output format can affect
-    // the configured input format.
-    if (!configureOutputFormat(outputProfile)) return false;
+    mInputBufferCount = minBuffers(V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, kInputBufferCount);
+    mOutputBufferCount = minBuffers(V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, kOutputBufferCount);
+    if (!createInputBuffers() || !createOutputBuffers()) {
+        *status = errnoToStatus(errno);
+        return false;
+    }
 
-    // Configure the input format. If the device doesn't support the specified format we'll use one
-    // of the device's preferred formats in combination with an input format convertor.
-    if (!configureInputFormat(kInputPixelFormat, stride)) return false;
+    ALOGI("%s %dx%d: input stride %u scanlines %u size %u, %zu input / %zu output buffers of "
+          "%u bytes",
+          profileToString(config.profile), mVisibleSize.width, mVisibleSize.height,
+          mDeviceInputLayout.stride, mDeviceInputLayout.scanlines, mDeviceInputLayout.sizeImage,
+          mInputBufferCount, mOutputBufferCount, mOutputBufferSize);
 
-    // Create input and output buffers.
-    if (!createInputBuffers() || !createOutputBuffers()) return false;
-
-    // Configure the device, setting all required controls.
-    if (!configureDevice(outputProfile, level)) return false;
-
-    // We're ready to start encoding now.
     setState(State::WAITING_FOR_INPUT_FRAME);
+    *status = C2_OK;
     return true;
 }
 
@@ -312,16 +456,15 @@ void V4L2Encoder::handleEncodeRequest() {
         return;
     }
 
-    // Request the next frame to be a key frame each time the counter reaches 0.
-    if (mKeyFrameCounter == 0) {
-        if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
-                                  {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME)})) {
+    // A key frame on request; the periodic ones come from the GOP size.
+    if (mKeyFrameRequested) {
+        mKeyFrameRequested = false;
+        if (!setCtrl(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1)) {
             ALOGE("Failed requesting key frame");
             onError();
             return;
         }
     }
-    mKeyFrameCounter = (mKeyFrameCounter + 1) % mKeyFramePeriod;
 
     // Enqueue the input frame in the V4L2 device.
     uint64_t index = encodeRequest.video_frame->index();
@@ -457,228 +600,214 @@ void V4L2Encoder::onDrainDone(bool done) {
     }
 }
 
-bool V4L2Encoder::configureInputFormat(VideoPixelFormat inputFormat, uint32_t stride) {
+bool V4L2Encoder::configureInputFormat() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(mState == State::UNINITIALIZED);
     ALOG_ASSERT(!mInputQueue->isStreaming());
-    ALOG_ASSERT(!isEmpty(mVisibleSize));
 
-    // First try to use the requested pixel format directly.
-    std::optional<struct v4l2_format> format;
-    auto fourcc = Fourcc::fromVideoPixelFormat(inputFormat, false);
-    if (fourcc) {
-        format = mInputQueue->setFormat(fourcc->toV4L2PixFmt(), mVisibleSize, 0, stride);
-    }
-
-    // If the device doesn't support the requested input format we'll try the device's preferred
-    // input pixel formats and use a format convertor. We need to try all formats as some formats
-    // might not be supported for the configured output format.
+    // One plane of NV12; the device chooses stride and scanlines.
+    std::optional<struct v4l2_format> format =
+            mInputQueue->setFormat(V4L2_PIX_FMT_NV12, mVisibleSize, 0, 0);
     if (!format) {
-        std::vector<uint32_t> preferredFormats =
-                mDevice->preferredInputFormat(V4L2Device::Type::kEncoder);
-        for (uint32_t i = 0; !format && i < preferredFormats.size(); ++i) {
-            format = mInputQueue->setFormat(preferredFormats[i], mVisibleSize, 0, stride);
-        }
+        ALOGE("Failed to set the NV12 input format (errno %d)", errno);
+        return false;
     }
-
-    if (!format) {
-        ALOGE("Failed to set input format to %s", videoPixelFormatToString(inputFormat).c_str());
+    const v4l2_pix_format_mplane& pix = format->fmt.pix_mp;
+    if (pix.num_planes != 1 || pix.width < static_cast<uint32_t>(mVisibleSize.width) ||
+        pix.height < static_cast<uint32_t>(mVisibleSize.height)) {
+        ALOGE("Unusable input format %ux%u, %u planes", pix.width, pix.height, pix.num_planes);
+        return false;
+    }
+    mDeviceInputLayout.stride = pix.plane_fmt[0].bytesperline;
+    mDeviceInputLayout.scanlines = pix.height;
+    mDeviceInputLayout.sizeImage = pix.plane_fmt[0].sizeimage;
+    if (mDeviceInputLayout.sizeImage <
+        mDeviceInputLayout.stride * mDeviceInputLayout.scanlines * 3 / 2) {
+        ALOGE("Input size image %u too small for stride %u x %u", mDeviceInputLayout.sizeImage,
+              mDeviceInputLayout.stride, mDeviceInputLayout.scanlines);
         return false;
     }
 
-    // Check whether the negotiated input format is valid. The coded size might be adjusted to match
-    // encoder minimums, maximums and alignment requirements of the currently selected formats.
     auto layout = V4L2Device::v4L2FormatToVideoFrameLayout(*format);
-    if (!layout) {
-        ALOGE("Invalid input layout");
+    if (layout) mInputLayout = layout.value();
+    mInputCodedSize = ui::Size(pix.width, pix.height);
+
+    // The visible rectangle.
+    struct v4l2_selection selection;
+    memset(&selection, 0, sizeof(selection));
+    selection.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    selection.target = V4L2_SEL_TGT_CROP;
+    selection.r.width = mVisibleSize.width;
+    selection.r.height = mVisibleSize.height;
+    if (mDevice->ioctl(VIDIOC_S_SELECTION, &selection) != 0) {
+        ALOGE("Failed to set the visible rectangle %dx%d", mVisibleSize.width,
+              mVisibleSize.height);
         return false;
     }
-
-    mInputLayout = layout.value();
-    if (!contains(Rect(mInputLayout->mCodedSize.width, mInputLayout->mCodedSize.height),
-                  Rect(mVisibleSize.width, mVisibleSize.height))) {
-        ALOGE("Input size %s exceeds encoder capability, encoder can handle %s",
-              toString(mVisibleSize).c_str(), toString(mInputLayout->mCodedSize).c_str());
-        return false;
+    if (selection.r.width != static_cast<uint32_t>(mVisibleSize.width) ||
+        selection.r.height != static_cast<uint32_t>(mVisibleSize.height)) {
+        ALOGW("Visible rectangle adjusted to %ux%u", selection.r.width, selection.r.height);
     }
 
-    // Calculate the input coded size from the format.
-    // TODO(dstaessens): How is this different from mInputLayout->coded_size()?
-    mInputCodedSize = V4L2Device::allocatedSizeFromV4L2Format(*format);
-
-    // Configuring the input format might cause the output buffer size to change.
+    // The input format can change the bitstream buffer size.
     auto outputFormat = mOutputQueue->getFormat();
-    if (!outputFormat.first) {
-        ALOGE("Failed to get output format (errno: %i)", outputFormat.second);
-        return false;
+    if (outputFormat.first) {
+        mOutputBufferSize = std::max<uint32_t>(
+                outputFormat.first->fmt.pix_mp.plane_fmt[0].sizeimage,
+                minOutputBufferSize(mVisibleSize));
     }
-    uint32_t AdjustedOutputBufferSize = outputFormat.first->fmt.pix_mp.plane_fmt[0].sizeimage;
-    if (mOutputBufferSize != AdjustedOutputBufferSize) {
-        mOutputBufferSize = AdjustedOutputBufferSize;
-        ALOGV("Output buffer size adjusted to: %u", mOutputBufferSize);
-    }
-
-    // The coded input size might be different from the visible size due to alignment requirements,
-    // So we need to specify the visible rectangle. Note that this rectangle might still be adjusted
-    // due to hardware limitations.
-    Rect visibleRectangle(mVisibleSize.width, mVisibleSize.height);
-
-    struct v4l2_rect rect;
-    memset(&rect, 0, sizeof(rect));
-    rect.left = visibleRectangle.left;
-    rect.top = visibleRectangle.top;
-    rect.width = visibleRectangle.width();
-    rect.height = visibleRectangle.height();
-
-    // Try to adjust the visible rectangle using the VIDIOC_S_SELECTION command. If this is not
-    // supported we'll try to use the VIDIOC_S_CROP command instead. The visible rectangle might be
-    // adjusted to conform to hardware limitations (e.g. round to closest horizontal and vertical
-    // offsets, width and height).
-    struct v4l2_selection selection_arg;
-    memset(&selection_arg, 0, sizeof(selection_arg));
-    selection_arg.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-    selection_arg.target = V4L2_SEL_TGT_CROP;
-    selection_arg.r = rect;
-    if (mDevice->ioctl(VIDIOC_S_SELECTION, &selection_arg) == 0) {
-        visibleRectangle = Rect(selection_arg.r.left, selection_arg.r.top,
-                                selection_arg.r.left + selection_arg.r.width,
-                                selection_arg.r.top + selection_arg.r.height);
-    } else {
-        struct v4l2_crop crop;
-        memset(&crop, 0, sizeof(v4l2_crop));
-        crop.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-        crop.c = rect;
-        if (mDevice->ioctl(VIDIOC_S_CROP, &crop) != 0 ||
-            mDevice->ioctl(VIDIOC_G_CROP, &crop) != 0) {
-            ALOGE("Failed to crop to specified visible rectangle");
-            return false;
-        }
-        visibleRectangle = Rect(crop.c.left, crop.c.top, crop.c.left + crop.c.width,
-                                crop.c.top + crop.c.height);
-    }
-
-    ALOGV("Input format set to %s (size: %s, adjusted size: %dx%d, coded size: %s)",
-          videoPixelFormatToString(mInputLayout->mFormat).c_str(), toString(mVisibleSize).c_str(),
-          visibleRectangle.width(), visibleRectangle.height(), toString(mInputCodedSize).c_str());
-
-    mVisibleSize.set(visibleRectangle.width(), visibleRectangle.height());
     return true;
 }
 
 bool V4L2Encoder::configureOutputFormat(C2Config::profile_t outputProfile) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(mState == State::UNINITIALIZED);
     ALOG_ASSERT(!mOutputQueue->isStreaming());
-    ALOG_ASSERT(!isEmpty(mVisibleSize));
 
+    // sizeimage 0: the driver's own bitstream buffer size.
     auto format = mOutputQueue->setFormat(V4L2Device::c2ProfileToV4L2PixFmt(outputProfile, false),
-                                          mVisibleSize, GetMaxOutputBufferSize(mVisibleSize));
+                                          mVisibleSize, 0);
     if (!format) {
-        ALOGE("Failed to set output format to %s", profileToString(outputProfile));
+        ALOGE("Failed to set output format to %s (errno %d)", profileToString(outputProfile),
+              errno);
         return false;
     }
-
-    // The device might adjust the requested output buffer size to match hardware requirements.
-    mOutputBufferSize = format->fmt.pix_mp.plane_fmt[0].sizeimage;
-
-    ALOGV("Output format set to %s (buffer size: %u)", profileToString(outputProfile),
-          mOutputBufferSize);
+    mOutputBufferSize = std::max<uint32_t>(format->fmt.pix_mp.plane_fmt[0].sizeimage,
+                                           minOutputBufferSize(mVisibleSize));
     return true;
 }
 
-bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
-                                  std::optional<const uint8_t> outputH264Level) {
+bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
-    // Enable frame-level bitrate control. This is the only mandatory general control.
-    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
-                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1)})) {
-        ALOGW("Failed enabling bitrate control");
-        // TODO(b/161508368): V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE is currently not supported yet,
-        // assume the operation was successful for now.
-    }
+    const bool h264 = isH264(c.profile);
+    const bool hevc = isHevc(c.profile);
 
-    // Additional optional controls:
-    // - Enable macroblock-level bitrate control.
-    // - Set GOP length to 0 to disable periodic key frames.
-    mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE, 1),
-                                                V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0)});
-
-    // All controls below are H.264-specific, so we can return here if the profile is not H.264.
-    if (outputProfile >= C2Config::PROFILE_AVC_BASELINE &&
-        outputProfile <= C2Config::PROFILE_AVC_ENHANCED_MULTIVIEW_DEPTH_HIGH) {
-        return configureH264(outputProfile, outputH264Level);
-    }
-
-    return true;
-}
-
-bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
-                                std::optional<const uint8_t> outputH264Level) {
-    // When encoding H.264 we want to prepend SPS and PPS to each IDR for resilience. Some
-    // devices support this through the V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR control.
-    // Otherwise we have to cache the latest SPS and PPS and inject these manually.
-    if (mDevice->isCtrlExposed(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR)) {
-        if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
-                                  {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1)})) {
-            ALOGE("Failed to configure device to prepend SPS and PPS to each IDR");
-            return false;
+    // Profile and level.
+    if (h264) {
+        const int32_t profile = h264Profile(c.profile);
+        if (profile < 0 || !setCtrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE, profile, true)) return false;
+        const int32_t level = h264Level(c.level);
+        if (level >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_H264_LEVEL, level);
+    } else if (hevc) {
+        const int32_t profile = hevcProfile(c.profile);
+        if (profile < 0 || !setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE, profile, true)) return false;
+        auto [level, tier] = hevcLevel(c.level);
+        if (level >= 0) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_TIER, tier);
+            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, level);
         }
-        mInjectParamsBeforeIDR = false;
-        ALOGV("Device supports prepending SPS and PPS to each IDR");
+    } else if (isVp8(c.profile)) {
+        setCtrl(V4L2_CID_MPEG_VIDEO_VP8_PROFILE, c.profile - C2Config::PROFILE_VP8_0);
+    }
+
+    // Rate control. Intra refresh and LTR only work under CBR in this firmware.
+    int32_t rc = kVidcRcVbr;
+    if (c.bitrateMode == C2Config::BITRATE_IGNORE) {
+        rc = kVidcRcCq;
+    } else if (c.bitrateMode == C2Config::BITRATE_CONST ||
+               c.bitrateMode == C2Config::BITRATE_CONST_SKIP_ALLOWED ||
+               c.intraRefreshPeriod > 0 || c.ltrCount > 0) {
+        rc = kVidcRcCbr;
+    }
+    if (!setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, rc, true)) return false;
+    // Must follow the mode: the driver takes the mode when rate control is enabled.
+    setCtrl(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 1);
+    if (rc == kVidcRcCq) {
+        setCtrl(kVidcCompressionQuality, static_cast<int32_t>(std::clamp(c.quality, 1u, 100u)));
     } else {
-        mInjectParamsBeforeIDR = true;
-        ALOGV("Device doesn't support prepending SPS and PPS to IDR, injecting manually.");
+        if (!setCtrl(V4L2_CID_MPEG_VIDEO_BITRATE, static_cast<int32_t>(c.bitrate), true))
+            return false;
     }
 
-    // Set the H.264 profile.
-    const int32_t profile = V4L2Device::c2ProfileToV4L2H264Profile(outputProfile);
-    if (profile < 0) {
-        ALOGE("Trying to set invalid H.264 profile");
-        return false;
-    }
-    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
-                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_H264_PROFILE, profile)})) {
-        ALOGE("Failed setting H.264 profile to %u", outputProfile);
-        return false;
+    // Key frames: |keyFramePeriod| frames per GOP, 0 = only the first (the node translates).
+    if (!setCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, static_cast<int32_t>(c.keyFramePeriod))) {
+        ALOGW("No GOP size control");
     }
 
-    std::vector<V4L2ExtCtrl> h264Ctrls;
+    if (h264 || hevc) {
+        setCtrl(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+                V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+        setCtrl(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, c.prependHeaders ? 1 : 0);
+        setCtrl(V4L2_CID_MPEG_VIDEO_B_FRAMES, static_cast<int32_t>(c.bFrames));
+    }
 
-    // No B-frames, for lowest decoding latency.
-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
-    // Quantization parameter maximum value (for variable bitrate control).
-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 51);
+    // QP bounds, packed I | P << 8 | B << 16 for every codec. Unset fields take the full range.
+    auto pack = [](int32_t i, int32_t p, int32_t b, int32_t dflt) {
+        auto v = [dflt](int32_t x) { return static_cast<uint32_t>(x < 0 ? dflt : x) & 0xff; };
+        return static_cast<int32_t>(v(i) | (v(p) << 8) | (v(b) << 16));
+    };
+    const int32_t qpMax = isVp8(c.profile) ? 127 : 51;
+    const int32_t qpMin = isVp8(c.profile) ? 0 : 1;
+    if (c.minQpI >= 0 || c.minQpP >= 0 || c.minQpB >= 0) {
+        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, pack(c.minQpI, c.minQpP, c.minQpB, qpMin));
+    }
+    if (c.maxQpI >= 0 || c.maxQpP >= 0 || c.maxQpB >= 0) {
+        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, pack(c.maxQpI, c.maxQpP, c.maxQpB, qpMax));
+    }
+    if (c.initQpI >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, c.initQpI);
+    if (c.initQpP >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, c.initQpP);
+    if (c.initQpB >= 0) setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP, c.initQpB);
 
-    // Set H.264 output level. Use Level 4.0 as fallback default.
-    int32_t h264Level =
-            static_cast<int32_t>(outputH264Level.value_or(V4L2_MPEG_VIDEO_H264_LEVEL_4_0));
-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264Level);
+    // Intra refresh: the whole picture every |intraRefreshPeriod| frames.
+    if (c.intraRefreshPeriod > 0) {
+        setCtrl(kVidcIntraRefreshRandom, static_cast<int32_t>(c.intraRefreshPeriod));
+    }
 
-    // Ask not to put SPS and PPS into separate bitstream buffers.
-    h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
-                           V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+    // Temporal layers (hierarchical P) with per-layer bitrate shares.
+    if ((h264 || hevc) && c.temporalLayers > 1) {
+        setCtrl(kVidcMaxHierCodingLayer, static_cast<int32_t>(c.temporalLayers));
+        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_TYPE, V4L2_MPEG_VIDEO_HEVC_HIERARCHICAL_CODING_P);
+        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_LAYER, static_cast<int32_t>(c.temporalLayers));
+        static const uint32_t kLayerBr[] = {
+                V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L0_BR, V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L1_BR,
+                V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L2_BR, V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L3_BR,
+                V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L4_BR, V4L2_CID_MPEG_VIDEO_HEVC_HIER_CODING_L5_BR};
+        for (size_t i = 0; i < c.layerBitrateRatios.size() && i < 6; ++i) {
+            setCtrl(kLayerBr[i],
+                    static_cast<int32_t>(c.bitrate * c.layerBitrateRatios[i] / 100.0f));
+        }
+    }
 
-    // Ignore return value as these controls are optional.
-    mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(h264Ctrls));
+    if ((h264 || hevc) && c.ltrCount > 0) setCtrl(kVidcLtrCount, static_cast<int32_t>(c.ltrCount));
 
-    return true;
-}
+    // VUI colour description.
+    if (c.colorRange || c.colorPrimaries || c.colorTransfer || c.colorMatrix) {
+        setCtrl(kVidcFullRange, c.colorRange == C2Color::RANGE_FULL ? 1 : 0);
+        setCtrl(kVidcColorSpace, isoPrimaries(c.colorPrimaries));
+        setCtrl(kVidcTransferChars, isoTransfer(c.colorTransfer));
+        setCtrl(kVidcMatrixCoeffs, isoMatrix(c.colorMatrix));
+    }
 
-bool V4L2Encoder::configureBitrateMode(C2Config::bitrate_mode_t bitrateMode) {
-    ALOGV("%s()", __func__);
-    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+    if (c.rotation) setCtrl(V4L2_CID_ROTATE, c.rotation);
+    if (c.hFlip) setCtrl(V4L2_CID_HFLIP, 1);
+    if (c.vFlip) setCtrl(V4L2_CID_VFLIP, 1);
+    if (c.lowLatency) setCtrl(kVidcLowLatency, 1);
 
-    v4l2_mpeg_video_bitrate_mode v4l2BitrateMode =
-            V4L2Device::c2BitrateModeToV4L2BitrateMode(bitrateMode);
-    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
-                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, v4l2BitrateMode)})) {
-        // TODO(b/190336806): Our stack doesn't support bitrate mode changes yet. We default to CBR
-        // which is currently the only supported mode so we can safely ignore this for now.
-        ALOGW("Setting bitrate mode to %u failed", v4l2BitrateMode);
+    if ((h264 || hevc) && c.sliceMode != 0 && c.sliceSize > 0) {
+        if (c.sliceMode == 1) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE,
+                    V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_MB);
+            setCtrl(V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB, static_cast<int32_t>(c.sliceSize));
+        } else {
+            setCtrl(V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE,
+                    V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_BYTES);
+            setCtrl(V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_BYTES, static_cast<int32_t>(c.sliceSize));
+        }
+    }
+    if (h264 && c.entropyMode >= 0) {
+        setCtrl(V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
+                c.entropyMode ? V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC
+                              : V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
+    }
+    if (c.vbvDelayMs > 0) setCtrl(V4L2_CID_MPEG_VIDEO_VBV_DELAY, static_cast<int32_t>(c.vbvDelayMs));
+    if (c.gridSize > 0) setCtrl(kVidcImgGridSize, static_cast<int32_t>(c.gridSize));
+    if (c.priority >= 0) setCtrl(kVidcPriority, c.priority);
+    if (c.operatingRate > 0) {
+        // Q16 frames per second.
+        setCtrl(kVidcOperatingRate,
+                static_cast<int32_t>(std::min(c.operatingRate, 32767.0f) * 65536.0f));
     }
     return true;
 }
@@ -745,8 +874,6 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
     ALOG_ASSERT(mInputQueue->freeBuffersCount() > 0);
     ALOG_ASSERT(mState == State::ENCODING);
     ALOG_ASSERT(frame);
-    ALOG_ASSERT(mInputLayout->mFormat == frame->pixelFormat());
-    ALOG_ASSERT(mInputLayout->mPlanes.size() == frame->planes().size());
 
     auto format = frame->pixelFormat();
     auto& planes = frame->planes();
@@ -767,41 +894,16 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
              .tv_usec = static_cast<time_t>(timestamp % ::base::Time::kMicrosecondsPerSecond)});
     size_t bufferId = buffer->bufferId();
 
+    // One plane: the picture starts |offset| bytes into the buffer (data_offset, which the
+    // driver passes to the firmware) and the device reads sizeimage bytes from there.
     std::vector<int> fds = frame->fds();
-    if (mInputLayout->mMultiPlanar) {
-        // If the input format is multi-planar, then we need to submit one memory plane per color
-        // plane of our input frames.
-        for (size_t i = 0; i < planes.size(); ++i) {
-            size_t bytesUsed = ::base::checked_cast<size_t>(
-                    getArea(planeSize(format, i, mInputLayout->mCodedSize)).value());
-
-            // TODO(crbug.com/901264): The way to pass an offset within a DMA-buf is not defined
-            // in V4L2 specification, so we abuse data_offset for now. Fix it when we have the
-            // right interface, including any necessary validation and potential alignment.
-            buffer->setPlaneDataOffset(i, planes[i].mOffset);
-            bytesUsed += planes[i].mOffset;
-            // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
-            buffer->setPlaneSize(i, mInputLayout->mPlanes[i].mSize + planes[i].mOffset);
-            buffer->setPlaneBytesUsed(i, bytesUsed);
-        }
-    } else {
-        ALOG_ASSERT(!planes.empty());
-        // If the input format is single-planar, then we only submit one buffer which contains
-        // all the color planes.
-        size_t bytesUsed = allocationSize(format, mInputLayout->mCodedSize);
-
-        // TODO(crbug.com/901264): The way to pass an offset within a DMA-buf is not defined
-        // in V4L2 specification, so we abuse data_offset for now. Fix it when we have the
-        // right interface, including any necessary validation and potential alignment.
-        buffer->setPlaneDataOffset(0, planes[0].mOffset);
-        bytesUsed += planes[0].mOffset;
-        // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
-        buffer->setPlaneSize(0, bytesUsed);
-        buffer->setPlaneBytesUsed(0, bytesUsed);
-        // We only have one memory plane so we shall submit only one FD. The others are duplicates
-        // of the first one anyway.
-        fds.resize(1);
-    }
+    fds.resize(1);
+    const uint32_t offset = planes.empty() ? 0 : planes[0].mOffset;
+    const uint32_t bytesUsed = offset + mDeviceInputLayout.sizeImage;
+    buffer->setPlaneDataOffset(0, offset);
+    buffer->setPlaneSize(0, bytesUsed);
+    buffer->setPlaneBytesUsed(0, bytesUsed);
+    (void)format;
 
     if (!std::move(*buffer).queueDMABuf(fds)) {
         ALOGE("Failed to queue input buffer using QueueDMABuf");
@@ -939,49 +1041,10 @@ bool V4L2Encoder::dequeueOutputBuffer() {
 
     std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
             std::move(mOutputBuffers[buffer->bufferId()]);
+    // Empty buffers (the header-only buffer, frames the rate control skipped) carry nothing.
     if (encodedDataSize > 0) {
-        if (!mInjectParamsBeforeIDR) {
-            // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
-            mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
-                                    buffer->isKeyframe(), std::move(bitstreamBuffer));
-        } else if (!buffer->isKeyframe()) {
-            // We need to inject SPS and PPS before IDR frames, but this frame is not a key frame.
-            // We can return the buffer as-is, but need to update our SPS and PPS cache if required.
-            C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
-                    bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
-            C2ReadView readView = constBlock.map().get();
-            extractSPSPPS(readView.data(), encodedDataSize, &mCachedSPS, &mCachedPPS);
-            mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
-                                    buffer->isKeyframe(), std::move(bitstreamBuffer));
-        } else {
-            // We need to inject our cached SPS and PPS NAL units to the IDR frame. It's possible
-            // this frame already has SPS and PPS NAL units attached, in which case we only need to
-            // update our cached SPS and PPS.
-            C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
-                    bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
-            C2ReadView readView = constBlock.map().get();
-
-            // Allocate a new buffer to copy the data with prepended SPS and PPS into.
-            std::unique_ptr<BitstreamBuffer> prependedBitstreamBuffer;
-            mFetchOutputBufferCb.Run(mOutputBufferSize, &prependedBitstreamBuffer);
-            if (!prependedBitstreamBuffer) {
-                ALOGE("Failed to fetch output block");
-                onError();
-                return false;
-            }
-            C2WriteView writeView = prependedBitstreamBuffer->dmabuf->map().get();
-
-            // If there is not enough space in the output buffer just return the original buffer.
-            size_t newSize = prependSPSPPSToIDR(readView.data(), encodedDataSize, writeView.data(),
-                                                writeView.size(), &mCachedSPS, &mCachedPPS);
-            if (newSize > 0) {
-                mOutputBufferDoneCb.Run(newSize, timestamp.InMicroseconds(), buffer->isKeyframe(),
-                                        std::move(prependedBitstreamBuffer));
-            } else {
-                mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
-                                        buffer->isKeyframe(), std::move(bitstreamBuffer));
-            }
-        }
+        mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(), buffer->isKeyframe(),
+                                std::move(bitstreamBuffer));
     }
 
     // If the buffer is marked as last and we were flushing the encoder, flushing is now done.
@@ -1013,7 +1076,7 @@ bool V4L2Encoder::createInputBuffers() {
 
     // No memory is allocated here, we just generate a list of buffers on the input queue, which
     // will hold memory handles to the real buffers.
-    if (mInputQueue->allocateBuffers(kInputBufferCount, V4L2_MEMORY_DMABUF) < kInputBufferCount) {
+    if (mInputQueue->allocateBuffers(mInputBufferCount, V4L2_MEMORY_DMABUF) < mInputBufferCount) {
         ALOGE("Failed to create V4L2 input buffers.");
         return false;
     }
@@ -1030,8 +1093,8 @@ bool V4L2Encoder::createOutputBuffers() {
 
     // No memory is allocated here, we just generate a list of buffers on the output queue, which
     // will hold memory handles to the real buffers.
-    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_DMABUF) <
-        kOutputBufferCount) {
+    if (mOutputQueue->allocateBuffers(mOutputBufferCount, V4L2_MEMORY_DMABUF) <
+        mOutputBufferCount) {
         ALOGE("Failed to create V4L2 output buffers.");
         return false;
     }

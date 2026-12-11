@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -30,7 +31,7 @@
 namespace android {
 
 struct BitstreamBuffer;
-class FormatConverter;
+class EncodeInputConverter;
 class VideoEncoder;
 class EncodeInterface;
 
@@ -71,7 +72,8 @@ protected:
     EncodeComponent(const EncodeComponent&) = delete;
     EncodeComponent& operator=(const EncodeComponent&) = delete;
 
-    // Initialize the V4L2 device for encoding with the requested configuration.
+    // Initialize the V4L2 device for encoding with the requested configuration. On failure
+    // |mStartStatus| says why (C2_NO_MEMORY when the device has no room for the session).
     virtual bool initializeEncoder() = 0;
 
     // Initialize the encoder on the encoder thread.
@@ -99,7 +101,7 @@ protected:
     // Schedule the next encode operation on the V4L2 device.
     void scheduleNextEncodeTask();
     // Encode the specified |block| with corresponding |index| and |timestamp|.
-    bool encode(C2ConstGraphicBlock block, uint64_t index, int64_t timestamp);
+    bool encode(int fd, uint32_t offset, uint64_t index, int64_t timestamp);
     // Flush the encoder.
     void flush();
 
@@ -120,6 +122,11 @@ protected:
     bool isWorkDone(const C2Work& work) const;
     // Notify the listener the specified |work| item is finished.
     void reportWork(std::unique_ptr<C2Work> work);
+    // Report every finished work item, in queue order.
+    void reportDoneWork();
+    // Prepare the input of |work| for the device (direct or through a converted copy) and queue
+    // it. Returns false if it has to wait for a free conversion buffer.
+    bool prepareAndEncode(std::unique_ptr<C2Work>& work);
 
     // Configure the c2 block pool that will be used to create output buffers.
     bool getBlockPool();
@@ -149,15 +156,19 @@ protected:
     // The component's listener to be notified when events occur, only accessed on encoder thread.
     std::shared_ptr<Listener> mListener;
 
+    // Why start() failed, set by initializeEncoder().
+    c2_status_t mStartStatus = C2_CORRUPTED;
+
     // The queue of encode work items waiting for free buffers in the input convertor.
     std::queue<std::unique_ptr<C2Work>> mInputConverterQueue;
-    // An input format convertor will be used if the device doesn't support the video's format.
-    std::unique_ptr<FormatConverter> mInputFormatConverter;
-
-    // Pixel format of frames sent to V4L2 encoder, determined when the first input frame is queued.
-    VideoPixelFormat mInputPixelFormat = VideoPixelFormat::UNKNOWN;
-    // Layout of frames sent to V4L2 encoder, determined when the first input frame is queued.
-    std::vector<VideoFramePlane> mInputLayout;
+    // Copies or converts input the device cannot read in place.
+    std::unique_ptr<EncodeInputConverter> mInputConverter;
+    // Whether the input path was chosen (on the first frame).
+    bool mInputPathChosen = false;
+    // Frames whose input buffer was dropped by the encoder without an output buffer.
+    std::set<uint64_t> mDroppedFrames;
+    // B frames are configured: output arrives in decode order.
+    bool mReorder = false;
 
     // The bitrate currently configured on the v4l2 device.
     uint32_t mBitrate = 0;
