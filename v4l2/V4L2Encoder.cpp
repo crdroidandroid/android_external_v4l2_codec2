@@ -753,6 +753,9 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
         }
     } else if (isVp8(c.profile)) {
         setCtrl(V4L2_CID_MPEG_VIDEO_VP8_PROFILE, c.profile - C2Config::PROFILE_VP8_0);
+        // The firmware takes the VP8 version from the driver's level, which defaults to version
+        // 3 (bilinear prediction, simple loop filter); profile N is version N.
+        setCtrl(kVidcBase + 20, 1 + (c.profile - C2Config::PROFILE_VP8_0));
     }
 
     // Rate control. Intra refresh and LTR only work under CBR in this firmware.
