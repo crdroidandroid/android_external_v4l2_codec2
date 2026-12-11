@@ -1597,11 +1597,11 @@ constexpr uint32_t kV4L2CidVidcVp9Level = V4L2_CTRL_CLASS_MPEG | 0x2000 | 67;
 constexpr uint32_t kV4L2CidVidcMpeg2Level = V4L2_CTRL_CLASS_MPEG | 0x2000 | 23;
 constexpr uint32_t kV4L2CidVidcMpeg2Profile = V4L2_CTRL_CLASS_MPEG | 0x2000 | 24;
 
-// enum v4l2_mpeg_vidc_video_mpeg2_level: low, main, high 1440, high.
+// enum v4l2_mpeg_vidc_video_mpeg2_level: the driver maps 0, 1, 2 to the low,
+// main and high levels (HFI_MPEG2_LEVEL_LL/ML/HL); there is no high 1440.
 C2Config::level_t vidcMpeg2LevelToC2Level(uint32_t level) {
     static constexpr C2Config::level_t kLevels[] = {
-            C2Config::LEVEL_MP2V_LOW, C2Config::LEVEL_MP2V_MAIN, C2Config::LEVEL_MP2V_HIGH_1440,
-            C2Config::LEVEL_MP2V_HIGH};
+            C2Config::LEVEL_MP2V_LOW, C2Config::LEVEL_MP2V_MAIN, C2Config::LEVEL_MP2V_HIGH};
     return level < std::size(kLevels) ? kLevels[level] : C2Config::LEVEL_UNUSED;
 }
 
@@ -1740,7 +1740,7 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
         if (!getSupportedLevels(VideoCodec::MPEG2, &levels)) {
             ALOGW("Driver doesn't support QUERY MPEG2 levels, use default values");
             levels = {C2Config::LEVEL_MP2V_LOW, C2Config::LEVEL_MP2V_MAIN,
-                      C2Config::LEVEL_MP2V_HIGH_1440};
+                      C2Config::LEVEL_MP2V_HIGH};
         }
         break;
     default:

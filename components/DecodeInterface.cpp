@@ -288,7 +288,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
             break;
         case VideoCodec::MPEG2:
             levels = {C2Config::LEVEL_MP2V_LOW, C2Config::LEVEL_MP2V_MAIN,
-                      C2Config::LEVEL_MP2V_HIGH_1440};
+                      C2Config::LEVEL_MP2V_HIGH};
             break;
         }
     }
