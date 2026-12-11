@@ -136,6 +136,13 @@ protected:
     bool mIsSecure = false;
     // qti-ext-dec-thumbnail-mode: only sync frames come out.
     bool mThumbnailMode = false;
+    // HDR10 static metadata comes with the decoded frames (secure HEVC)
+    // rather than from parsing the input.
+    bool mDecoderHdrMetadata = false;
+    // A frame came out interlaced: from then on each frame's buffer gets its
+    // interlace flag, as buffers are reused.
+    bool mSawInterlaced = false;
+    bool mLastInterlaced = false;
     // The component state.
     std::atomic<ComponentState> mComponentState{ComponentState::STOPPED};
     // Whether we are currently draining the component. This is set when the component is processing
@@ -163,6 +170,10 @@ protected:
     std::deque<std::pair<uint64_t, C2HdrStaticMetadataStruct>> mPendingHdrStatic;
     // The latest merged info scheduled, to skip SEI that repeats it.
     std::optional<C2HdrStaticMetadataStruct> mLastHdrStatic;
+    // Merges stream HDR10 SEI into the static info so far; returns the new
+    // info if it changed.
+    std::optional<C2HdrStaticMetadataStruct> updateStreamHdrStatic(
+            const HEVCNalParser::HdrSei& sei);
     // The info of the current output buffers; null until a stream SEI has
     // carried any, so SDR streams get none.
     std::shared_ptr<C2StreamHdrStaticInfo::output> mCurrentHdrStatic;

@@ -6,11 +6,13 @@
 #define ANDROID_V4L2_CODEC2_COMPONENTS_VIDEO_FRAME_H
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <C2Buffer.h>
 
 #include <ui/Rect.h>
+#include <v4l2_codec2/common/HEVCNalParser.h>
 
 namespace android {
 
@@ -35,6 +37,16 @@ public:
     void setBitstreamId(int32_t bitstreamId);
     int32_t getBitstreamId() const;
 
+    // Whether the decoder reported the frame as interlaced (two fields woven
+    // into one frame).
+    void setInterlaced(bool interlaced) { mInterlaced = interlaced; }
+    bool isInterlaced() const { return mInterlaced; }
+
+    // HDR10 static metadata the decoder read from the stream for this frame,
+    // in SEI units (used where the component cannot parse the bitstream).
+    void setHdrSei(const HEVCNalParser::HdrSei& sei) { mHdrSei = sei; }
+    const std::optional<HEVCNalParser::HdrSei>& getHdrSei() const { return mHdrSei; }
+
     // Get the read-only C2GraphicBlock, should be called after calling setVisibleRect().
     C2ConstGraphicBlock getGraphicBlock();
 
@@ -45,6 +57,8 @@ private:
     std::vector<int> mFds;
     Rect mVisibleRect;
     int32_t mBitstreamId = -1;
+    bool mInterlaced = false;
+    std::optional<HEVCNalParser::HdrSei> mHdrSei;
 };
 
 }  // namespace android

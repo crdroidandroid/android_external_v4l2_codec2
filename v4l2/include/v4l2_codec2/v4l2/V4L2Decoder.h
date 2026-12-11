@@ -81,6 +81,8 @@ private:
                CompressedOutputCB compressedOutputCb);
     // S_CTRL of a msm_vidc private control; logs and returns false on failure.
     bool setVidcCtrl(uint32_t id, int32_t value, const char* name);
+    // Read the HDR10 static metadata the driver took from the stream's SEI.
+    std::optional<HEVCNalParser::HdrSei> readHdrMetadata();
     void applyOperatingRate(float fps);
     void applyLowLatency(bool enable);
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
@@ -142,6 +144,10 @@ private:
     // Session controls last given to the driver.
     DecoderControls mControls;
     VideoCodec mCodec;
+    // The driver reports per-frame metadata: the interlace field order, and
+    // (mHdrMetadata) the HDR10 SEI through read-only controls.
+    bool mFrameMetadata = false;
+    bool mHdrMetadata = false;
 
     // Tracks the last DMA buffer ID which was used for a given V4L2 input
     // buffer ID. Used to try to avoid re-importing buffers.

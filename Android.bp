@@ -19,7 +19,11 @@
 //
 // See README.md for how to use the implementation from v4l2_codec2.
 soong_namespace {
-    // No imports
+    // The QTI display metadata (interlaced frames).
+    imports: [
+        "vendor/qcom/opensource/commonsys-intf/display",
+        "vendor/qcom/opensource/display",
+    ],
 }
 
 package {

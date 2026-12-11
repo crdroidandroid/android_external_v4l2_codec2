@@ -163,6 +163,8 @@ public:
     bool isKeyframe() const;
     // Return the timestamp set by the driver on this buffer.
     struct timeval getTimeStamp() const;
+    // Return the field order the driver reported for this buffer.
+    uint32_t getField() const;
     // Returns the number of planes in this buffer.
     size_t planesCount() const;
     // Returns the number of bytes used for |plane|.

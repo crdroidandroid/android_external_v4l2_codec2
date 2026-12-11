@@ -32,6 +32,7 @@ cc_library {
     ],
 
     header_libs: [
+        "display_intf_headers",
         "libcodec2_internal",
     ],
     shared_libs: [
@@ -46,6 +47,7 @@ cc_library {
         "libstagefright_foundation",
         "libui",
         "libnativewindow",
+        "libqdMetaData",
         "libv4l2_codec2_common",
     ],
     static_libs: [

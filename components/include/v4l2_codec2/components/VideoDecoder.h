@@ -17,6 +17,10 @@
 
 namespace android {
 
+// Test knob: take the HDR10 static metadata of clear HEVC streams from the
+// decoder's metadata, as secure streams do, instead of parsing the SEI.
+constexpr char kDecoderHdrMetadataProp[] = "vendor.v4l2_codec2.decoder.hdr_metadata";
+
 // Session controls the client can set through the component interface. The
 // decoder applies them when it opens the session and again when they change.
 struct DecoderControls {

@@ -62,6 +62,10 @@ constexpr uint32_t kV4L2CidVidcConcealColor8Bit = V4L2_CTRL_CLASS_MPEG | 0x2000 
 constexpr uint32_t kV4L2CidVidcConcealColor10Bit = V4L2_CTRL_CLASS_MPEG | 0x2000 | 110;
 constexpr uint32_t kV4L2CidVidcHeifMode = V4L2_CTRL_CLASS_MPEG | 0x2000 | 134;
 constexpr uint32_t kV4L2CidVidcDisableTimestampReorder = V4L2_CTRL_CLASS_MPEG | 0x2000 | 136;
+// msm_vidc private V4L2_CID_MPEG_VIDC_VIDEO_EXTRADATA (V4L2_CID_MPEG_MSM_VIDC_BASE + 17):
+// EXTRADATA_DEFAULT turns on the firmware's per-frame metadata.
+constexpr uint32_t kV4L2CidVidcExtradata = V4L2_CTRL_CLASS_MPEG | 0x2000 | 17;
+constexpr int32_t kVidcExtradataDefault = 1;
 // V4L2_MPEG_VIDC_VIDEO_NAL_FORMAT_FOUR_BYTE_LENGTH
 constexpr int32_t kVidcNalFormatFourByteLength = 4;
 // Concealed macroblocks are painted black, as on the QCOM decoders
@@ -289,6 +293,21 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     }
     if (controls.thumbnail) setVidcCtrl(kV4L2CidVidcSyncFrameDecode, 1, "sync frame decode");
     mControls = controls;
+
+    // Per-frame metadata from the firmware, where userspace cannot get it:
+    // the field order of H.264 and MPEG-2 frames (both may be interlaced),
+    // and the HDR10 SEI of secure HEVC, whose bitstream is not readable.
+    // The property takes the HDR10 SEI from the driver for clear streams
+    // too, to check this path against the bitstream parser.
+    const bool wantField = codec == VideoCodec::H264 || codec == VideoCodec::MPEG2;
+    const bool wantHdr = codec == VideoCodec::HEVC &&
+                         (mIsSecure || property_get_bool(kDecoderHdrMetadataProp, false));
+    mFrameMetadata = false;
+    mHdrMetadata = false;
+    if (wantField || wantHdr) {
+        mFrameMetadata = setVidcCtrl(kV4L2CidVidcExtradata, kVidcExtradataDefault, "metadata");
+        mHdrMetadata = mFrameMetadata && wantHdr;
+    }
 
     if (!tryV4L2DecoderCmd(false)) {
         ALOGE("Device does not support flushing (V4L2_DEC_CMD_STOP)");
@@ -945,6 +964,14 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
             const Rect rect = getVisibleRect(mCodedSize, &valid);
             if (valid) mVisibleRect = rect;
             frame->setVisibleRect(mVisibleRect);
+            if (mFrameMetadata) {
+                const uint32_t field = dequeuedBuffer->getField();
+                frame->setInterlaced(field != V4L2_FIELD_NONE && field != V4L2_FIELD_ANY);
+                if (mHdrMetadata) {
+                    std::optional<HEVCNalParser::HdrSei> sei = readHdrMetadata();
+                    if (sei) frame->setHdrSei(*sei);
+                }
+            }
             mOutputCb.Run(std::move(frame));
         } else {
             // Workaround(b/168750131): If the buffer is not enqueued before the next drain is done,
@@ -1387,6 +1414,48 @@ void V4L2Decoder::setFrameRate(uint32_t fps) {
         return;
     }
     ALOGI("Frame rate set to %u", fps);
+}
+
+std::optional<HEVCNalParser::HdrSei> V4L2Decoder::readHdrMetadata() {
+    struct v4l2_ctrl_hdr10_cll_info cll = {};
+    struct v4l2_ctrl_hdr10_mastering_display mdcv = {};
+    struct v4l2_ext_control ctrls[2] = {};
+    ctrls[0].id = V4L2_CID_COLORIMETRY_HDR10_CLL_INFO;
+    ctrls[0].size = sizeof(cll);
+    ctrls[0].ptr = &cll;
+    ctrls[1].id = V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY;
+    ctrls[1].size = sizeof(mdcv);
+    ctrls[1].ptr = &mdcv;
+    struct v4l2_ext_controls ext = {};
+    ext.which = V4L2_CTRL_WHICH_CUR_VAL;
+    ext.count = 2;
+    ext.controls = ctrls;
+    if (mDevice->ioctl(VIDIOC_G_EXT_CTRLS, &ext) != 0) {
+        ALOGW("Failed to read the HDR10 metadata: errno %d; not trying again", errno);
+        mHdrMetadata = false;
+        return std::nullopt;
+    }
+
+    // The controls start zeroed: zero means the stream has not carried it.
+    HEVCNalParser::HdrSei sei;
+    if (mdcv.max_display_mastering_luminance != 0) {
+        sei.hasMasteringDisplay = true;
+        for (int c = 0; c < 3; ++c) {
+            sei.primariesX[c] = mdcv.display_primaries_x[c];
+            sei.primariesY[c] = mdcv.display_primaries_y[c];
+        }
+        sei.whitePointX = mdcv.white_point_x;
+        sei.whitePointY = mdcv.white_point_y;
+        sei.maxLuminance = mdcv.max_display_mastering_luminance;
+        sei.minLuminance = mdcv.min_display_mastering_luminance;
+    }
+    if (cll.max_content_light_level != 0 || cll.max_pic_average_light_level != 0) {
+        sei.hasContentLightLevel = true;
+        sei.maxContentLightLevel = cll.max_content_light_level;
+        sei.maxPicAverageLightLevel = cll.max_pic_average_light_level;
+    }
+    if (!sei.hasMasteringDisplay && !sei.hasContentLightLevel) return std::nullopt;
+    return sei;
 }
 
 bool V4L2Decoder::setVidcCtrl(uint32_t id, int32_t value, const char* name) {

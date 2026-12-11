@@ -651,6 +651,13 @@ struct timeval V4L2ReadableBuffer::getTimeStamp() const {
     return mBufferData->mV4l2Buffer.timestamp;
 }
 
+uint32_t V4L2ReadableBuffer::getField() const {
+    DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
+    ALOG_ASSERT(mBufferData);
+
+    return mBufferData->mV4l2Buffer.field;
+}
+
 size_t V4L2ReadableBuffer::planesCount() const {
     DCHECK_CALLED_ON_VALID_SEQUENCE(mSequenceChecker);
     ALOG_ASSERT(mBufferData);

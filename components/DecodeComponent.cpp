@@ -12,12 +12,14 @@
 #include <inttypes.h>
 #include <linux/videodev2.h>
 #include <stdint.h>
+#include <sys/mman.h>
 
 #include <cstring>
 #include <memory>
 #include <optional>
 
 #include <C2.h>
+#include <C2AllocatorGralloc.h>
 #include <C2PlatformSupport.h>
 #include <Codec2Mapper.h>
 #include <SimpleC2Interface.h>
@@ -27,7 +29,9 @@
 #include <base/time/time.h>
 #include <cutils/properties.h>
 #include <log/log.h>
+#include <gr_priv_handle.h>
 #include <media/stagefright/foundation/ColorUtils.h>
+#include <qdMetaData.h>
 #include <utils/Trace.h>
 
 #include <v4l2_codec2/common/Common.h>
@@ -241,6 +245,29 @@ bool isNoShowFrameWork(const C2Work& work, const C2WorkOrdinalStruct& currOrdina
     return smallOrdinal && !outputReturned && !specialWork;
 }
 
+// Marks the buffer's frame as two woven fields (or not) in its gralloc
+// metadata, where the display looks for it and deinterlaces the layer.
+void setGrallocInterlaced(const C2ConstGraphicBlock& block, bool interlaced) {
+    native_handle_t* handle = UnwrapNativeCodec2GrallocHandle(block.handle());
+    if (handle == nullptr) return;
+    if (private_handle_t::validate(handle) == 0) {
+        const int fd = reinterpret_cast<const private_handle_t*>(handle)->fd_metadata;
+        // Map the metadata here: addresses in the handle belong to whichever
+        // process mapped it.
+        const size_t size = getMetaDataSize();
+        void* base = fd >= 0 ? mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                             : MAP_FAILED;
+        if (base != MAP_FAILED) {
+            int32_t flag = interlaced ? 1 : 0;
+            if (setMetaDataVa(static_cast<MetaData_t*>(base), PP_PARAM_INTERLACED, &flag) != 0) {
+                ALOGW("Failed to set the interlace flag of the frame");
+            }
+            munmap(base, size);
+        }
+    }
+    native_handle_delete(handle);
+}
+
 }  // namespace
 
 DecodeComponent::DecodeComponent(uint32_t debugStreamId, const std::string& name, c2_node_id_t id,
@@ -250,6 +277,7 @@ DecodeComponent::DecodeComponent(uint32_t debugStreamId, const std::string& name
         mIntf(std::make_shared<SimpleInterface<DecodeInterface>>(name.c_str(), id, mIntfImpl)) {
     ALOGV("%s(%s)", __func__, name.c_str());
     mIsSecure = name.find(".secure") != std::string::npos;
+    mDecoderHdrMetadata = mIsSecure || property_get_bool(kDecoderHdrMetadataProp, false);
 }
 
 DecodeComponent::~DecodeComponent() {
@@ -383,6 +411,8 @@ void DecodeComponent::stopTask() {
     mPendingSpsCrops.clear();
     mSpsCrop.reset();
     mPendingHdrStatic.clear();
+    mSawInterlaced = false;
+    mLastInterlaced = false;
     mLastHdrStatic.reset();
     mCurrentHdrStatic.reset();
     mSeiHdr10Plus.clear();
@@ -668,7 +698,15 @@ void DecodeComponent::parseHdrSei(const C2ConstLinearBlock& input, uint64_t fram
     HEVCNalParser::HdrSei sei;
     if (!parser.findHdrSei(&sei)) return;
     if (!sei.hdr10Plus.empty()) mSeiHdr10Plus[frameIndex] = std::move(sei.hdr10Plus);
-    if (!sei.hasMasteringDisplay && !sei.hasContentLightLevel) return;
+    // The static part comes with the decoded frames instead.
+    if (mDecoderHdrMetadata) return;
+    std::optional<C2HdrStaticMetadataStruct> info = updateStreamHdrStatic(sei);
+    if (info) mPendingHdrStatic.emplace_back(frameIndex, *info);
+}
+
+std::optional<C2HdrStaticMetadataStruct> DecodeComponent::updateStreamHdrStatic(
+        const HEVCNalParser::HdrSei& sei) {
+    if (!sei.hasMasteringDisplay && !sei.hasContentLightLevel) return std::nullopt;
 
     // Start from what the stream said before, else from the container.
     C2HdrStaticMetadataStruct info{};
@@ -678,16 +716,16 @@ void DecodeComponent::parseHdrSei(const C2ConstLinearBlock& input, uint64_t fram
         mIntfImpl->getHdrStaticInfo(&info);
     }
     mergeHdrSei(sei, &info);
-    if (mLastHdrStatic && hdrStaticEqual(info, *mLastHdrStatic)) return;
+    if (mLastHdrStatic && hdrStaticEqual(info, *mLastHdrStatic)) return std::nullopt;
 
-    ALOGV("HDR SEI at frame %" PRIu64 ": R(%.4f,%.4f) G(%.4f,%.4f) B(%.4f,%.4f) W(%.4f,%.4f) "
+    ALOGV("Stream HDR10: R(%.4f,%.4f) G(%.4f,%.4f) B(%.4f,%.4f) W(%.4f,%.4f) "
           "lum %.4f-%.1f cll %.0f fall %.0f",
-          frameIndex, info.mastering.red.x, info.mastering.red.y, info.mastering.green.x,
+          info.mastering.red.x, info.mastering.red.y, info.mastering.green.x,
           info.mastering.green.y, info.mastering.blue.x, info.mastering.blue.y,
           info.mastering.white.x, info.mastering.white.y, info.mastering.minLuminance,
           info.mastering.maxLuminance, info.maxCll, info.maxFall);
     mLastHdrStatic = info;
-    mPendingHdrStatic.emplace_back(frameIndex, info);
+    return info;
 }
 
 void DecodeComponent::attachHdrDynamicInfo(C2Work* work, C2Buffer* buffer) {
@@ -905,7 +943,21 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
                         0u, visibleRect.width(), visibleRect.height()));
     }
 
+    // Metadata the decoder read from the stream for this frame.
+    const bool interlaced = frame->isInterlaced();
+    if (frame->getHdrSei()) {
+        std::optional<C2HdrStaticMetadataStruct> info = updateStreamHdrStatic(*frame->getHdrSei());
+        if (info) mPendingHdrStatic.emplace_back(frameIndex, *info);
+    }
+
     C2ConstGraphicBlock constBlock = std::move(frame)->getGraphicBlock();
+    if (interlaced != mLastInterlaced) {
+        ALOGI("Frame %" PRIu64 " is %s", frameIndex, interlaced ? "interlaced" : "progressive");
+        mLastInterlaced = interlaced;
+        mIntfImpl->setInterlaced(interlaced);
+    }
+    mSawInterlaced |= interlaced;
+    if (mSawInterlaced) setGrallocInterlaced(constBlock, interlaced);
     if (mIntfImpl->getPixelFormat() == HAL_PIXEL_FORMAT_YCBCR_420_888) {
         std::optional<C2ConstGraphicBlock> converted = convertTo8Bit(constBlock);
         if (converted) constBlock = std::move(*converted);
