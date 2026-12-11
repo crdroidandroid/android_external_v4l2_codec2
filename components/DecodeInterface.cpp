@@ -74,6 +74,16 @@ C2R DecodeInterface::HdrStaticInfoSetter(bool /* mayBlock */,
 }
 
 // static
+template <uint32_t kDelay>
+C2R DecodeInterface::OutputDelaySetter(bool /* mayBlock */, C2P<C2PortDelayTuning::output>& me,
+                                       const C2P<C2GlobalLowLatencyModeTuning>& lowLatency) {
+    // In low-latency mode the decoder hands out every frame as soon as it is
+    // decoded, so the client need not queue ahead of the output.
+    me.set().value = lowLatency.v.value ? 0u : kDelay;
+    return C2R::Ok();
+}
+
+// static
 C2R DecodeInterface::SizeSetter(bool /* mayBlock */,
                                 C2P<C2StreamPictureSizeInfo::output>& videoSize) {
     return videoSize.F(videoSize.v.width)
@@ -313,10 +323,32 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .withConstValue(
                                  new C2StreamBufferTypeSetting::output(0u, C2BufferData::GRAPHIC))
                          .build());
-    addParameter(
-            DefineParam(mOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
-                    .withConstValue(new C2PortDelayTuning::output(getOutputDelay(*mVideoCodec)))
-                    .build());
+    addParameter(DefineParam(mLowLatency, C2_PARAMKEY_LOW_LATENCY_MODE)
+                         .withDefault(new C2GlobalLowLatencyModeTuning(false))
+                         .withFields({C2F(mLowLatency, value).oneOf({false, true})})
+                         .withSetter(Setter<decltype(*mLowLatency)>::NonStrictValueWithNoDeps)
+                         .build());
+
+    const uint32_t outputDelay = getOutputDelay(*mVideoCodec);
+    C2R (*outputDelaySetter)(bool, C2P<C2PortDelayTuning::output>&,
+                             const C2P<C2GlobalLowLatencyModeTuning>&) = nullptr;
+    switch (outputDelay) {
+    case 16:
+        outputDelaySetter = OutputDelaySetter<16>;
+        break;
+    case 8:
+        outputDelaySetter = OutputDelaySetter<8>;
+        break;
+    default:
+        ALOG_ASSERT(outputDelay == 3);
+        outputDelaySetter = OutputDelaySetter<3>;
+        break;
+    }
+    addParameter(DefineParam(mOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
+                         .withDefault(new C2PortDelayTuning::output(outputDelay))
+                         .withFields({C2F(mOutputDelay, value).inRange(0, outputDelay)})
+                         .withSetter(outputDelaySetter, mLowLatency)
+                         .build());
 
     // This value is set according to the relation between kNumInputBuffers = 16 and the current
     // codec2 framework implementation. Specifically, this generally limits the framework to using
@@ -519,6 +551,7 @@ DecoderControls DecodeInterface::getDecoderControls() const {
     DecoderControls controls;
     // Codec2 priority: 0 and above is realtime, below 0 best effort.
     controls.realtime = mPriority->value >= 0;
+    controls.lowLatency = mLowLatency->value;
     // A negative rate asks for the fastest clock (turbo); NaN counts as unset.
     const float rate = mOperatingRate->value;
     controls.operatingRate = (rate > 0.0f || rate < 0.0f) ? rate : 0.0f;

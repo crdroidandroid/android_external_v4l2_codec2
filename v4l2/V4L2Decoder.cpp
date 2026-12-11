@@ -49,6 +49,10 @@ constexpr uint32_t kV4L2CidVidcPriority = V4L2_CTRL_CLASS_MPEG | 0x2000 | 52;
 // msm_vidc private V4L2_CID_MPEG_VIDC_VIDEO_OPERATING_RATE (BASE + 53), Q16 fps.
 // The clock is voted for max(frame rate, operating rate); INT_MAX means turbo.
 constexpr uint32_t kV4L2CidVidcOperatingRate = V4L2_CTRL_CLASS_MPEG | 0x2000 | 53;
+// msm_vidc private V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE (BASE + 56) and
+// LOWLATENCY_HINT (BASE + 133): single-stage work mode, no batching.
+constexpr uint32_t kV4L2CidVidcLowLatencyMode = V4L2_CTRL_CLASS_MPEG | 0x2000 | 56;
+constexpr uint32_t kV4L2CidVidcLowLatencyHint = V4L2_CTRL_CLASS_MPEG | 0x2000 | 133;
 // The control's minimum and default: msm_vidc never votes below 30 fps.
 constexpr int32_t kDefaultOperatingRateQ16 = 30 << 16;
 
@@ -208,6 +212,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     // realtime sessions when the bitstream format is set.
     if (!controls.realtime) setVidcCtrl(kV4L2CidVidcPriority, 0, "priority");
     if (controls.operatingRate != 0.0f) applyOperatingRate(controls.operatingRate);
+    if (controls.lowLatency) applyLowLatency(true);
     mControls = controls;
 
     if (!tryV4L2DecoderCmd(false)) {
@@ -1292,6 +1297,15 @@ void V4L2Decoder::applyOperatingRate(float fps) {
     }
 }
 
+void V4L2Decoder::applyLowLatency(bool enable) {
+    // The work mode follows the mode at the next stream start; the clock and
+    // batching follow at once.
+    if (setVidcCtrl(kV4L2CidVidcLowLatencyMode, enable ? 1 : 0, "low latency")) {
+        setVidcCtrl(kV4L2CidVidcLowLatencyHint, enable ? 1 : 0, "low latency hint");
+        ALOGI("Low latency %s", enable ? "on" : "off");
+    }
+}
+
 void V4L2Decoder::setControls(const DecoderControls& controls) {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
     if (controls == mControls || mState == State::Error) return;
@@ -1303,6 +1317,7 @@ void V4L2Decoder::setControls(const DecoderControls& controls) {
         // Going back to no rate restores the driver default (and leaves turbo).
         applyOperatingRate(controls.operatingRate);
     }
+    if (controls.lowLatency != mControls.lowLatency) applyLowLatency(controls.lowLatency);
     mControls = controls;
 }
 

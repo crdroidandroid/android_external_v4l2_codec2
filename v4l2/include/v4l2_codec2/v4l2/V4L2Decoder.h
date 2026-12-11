@@ -80,6 +80,7 @@ private:
     // S_CTRL of a msm_vidc private control; logs and returns false on failure.
     bool setVidcCtrl(uint32_t id, int32_t value, const char* name);
     void applyOperatingRate(float fps);
+    void applyLowLatency(bool enable);
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
 
     // Sets minimal resolution and allocates minimal amount of output buffers for

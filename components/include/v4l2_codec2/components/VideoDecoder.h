@@ -25,9 +25,13 @@ struct DecoderControls {
     // Client operating rate in frames per second; 0 when the client set none,
     // negative for "as fast as possible".
     float operatingRate = 0.0f;
+    // Low-latency decoding (KEY_LOW_LATENCY): output each frame as soon as it
+    // is decoded.
+    bool lowLatency = false;
 
     bool operator==(const DecoderControls& o) const {
-        return realtime == o.realtime && operatingRate == o.operatingRate;
+        return realtime == o.realtime && operatingRate == o.operatingRate &&
+               lowLatency == o.lowLatency;
     }
     bool operator!=(const DecoderControls& o) const { return !(*this == o); }
 };

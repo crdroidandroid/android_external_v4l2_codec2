@@ -53,6 +53,10 @@ private:
     template <typename T>
     static C2R DefaultColorAspectsSetter(bool mayBlock, C2P<T>& def);
 
+    template <uint32_t kDelay>
+    static C2R OutputDelaySetter(bool mayBlock, C2P<C2PortDelayTuning::output>& me,
+                                 const C2P<C2GlobalLowLatencyModeTuning>& lowLatency);
+
     static C2R HdrStaticInfoSetter(bool mayBlock, C2P<C2StreamHdrStaticInfo::output>& me);
 
     static C2R MergedColorAspectsSetter(bool mayBlock,
@@ -115,6 +119,8 @@ private:
     // Client operating rate (KEY_OPERATING_RATE) and realtime priority (KEY_PRIORITY).
     std::shared_ptr<C2OperatingRateTuning> mOperatingRate;
     std::shared_ptr<C2RealTimePriorityTuning> mPriority;
+    // Low-latency mode (KEY_LOW_LATENCY); also drops the output delay to 0.
+    std::shared_ptr<C2GlobalLowLatencyModeTuning> mLowLatency;
 
     c2_status_t mInitStatus;
     std::optional<VideoCodec> mVideoCodec;
