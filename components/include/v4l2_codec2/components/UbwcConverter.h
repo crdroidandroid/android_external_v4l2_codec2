@@ -17,8 +17,13 @@ namespace android {
 // woven into alternate lines of the target.
 class UbwcConverter {
 public:
-    // Returns nullptr if libC2D2.so is unavailable.
-    static std::unique_ptr<UbwcConverter> Create();
+    // The converter of this process, or nullptr if libC2D2.so is unavailable.
+    // It stays loaded: setting up the GPU path takes seconds.
+    static std::shared_ptr<UbwcConverter> Get();
+    // Sets up the GPU path once per process with a small blit, in the
+    // background. |wait| blocks until it is done, so that the first frame of a
+    // stream that needs the converter is not seconds late.
+    static void Warm(bool wait);
     ~UbwcConverter();
 
     // |dst| is CPU-mappable, as wide and high as |src|. The two fields of an
@@ -29,6 +34,8 @@ public:
 
 private:
     struct Api;
+    static std::unique_ptr<UbwcConverter> Create();
+    static void WarmUp();
     explicit UbwcConverter(std::unique_ptr<Api> api);
 
     const std::unique_ptr<Api> mApi;

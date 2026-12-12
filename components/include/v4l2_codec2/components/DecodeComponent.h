@@ -161,7 +161,7 @@ protected:
     // no linear output): each is copied to a linear block.
     bool mConvertUbwc = false;
     bool mUbwcTenBit = false;
-    std::unique_ptr<UbwcConverter> mUbwcConverter;
+    std::shared_ptr<UbwcConverter> mUbwcConverter;
     // The component state.
     std::atomic<ComponentState> mComponentState{ComponentState::STOPPED};
     // Whether we are currently draining the component. This is set when the component is processing

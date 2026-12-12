@@ -303,6 +303,15 @@ c2_status_t DecodeComponent::start() {
         return C2_BAD_STATE;
     }
 
+    // MPEG-2 always, and interlaced H.264, decode to UBWC, which is copied
+    // to linear for clients that read frames. Set the copy up beforehand:
+    // the first frame would otherwise come seconds late.
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::MPEG2) {
+        UbwcConverter::Warm(/*wait=*/true);
+    } else if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) {
+        UbwcConverter::Warm(/*wait=*/false);
+    }
+
     if (!mDecoderThread.Start()) {
         ALOGE("Decoder thread failed to start.");
         return C2_CORRUPTED;
@@ -362,7 +371,7 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
     mConvertUbwc = ubwc && !canUseCompressedOutput(mUbwcTenBit);
     if (mConvertUbwc) {
         ALOGI("UBWC-only stream for a client that reads frames: copying them to linear");
-        if (!mUbwcConverter) mUbwcConverter = UbwcConverter::Create();
+        if (!mUbwcConverter) mUbwcConverter = UbwcConverter::Get();
         if (!mUbwcConverter) {
             reportError(C2_OMITTED);
             return nullptr;

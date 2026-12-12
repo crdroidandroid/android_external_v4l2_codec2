@@ -9,10 +9,16 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 
+#include <future>
+#include <mutex>
+
 #include <C2AllocatorGralloc.h>
+#include <C2BlockInternal.h>
+#include <C2PlatformSupport.h>
 #include <c2d2.h>
 #include <gr_priv_handle.h>
 #include <log/log.h>
+#include <system/graphics.h>
 #include <media/msm_media_info.h>
 
 namespace android {
@@ -92,12 +98,60 @@ std::unique_ptr<UbwcConverter> UbwcConverter::Create() {
     return std::unique_ptr<UbwcConverter>(new UbwcConverter(std::move(api)));
 }
 
+// static
+std::shared_ptr<UbwcConverter> UbwcConverter::Get() {
+    static const std::shared_ptr<UbwcConverter> sConverter(Create().release());
+    return sConverter;
+}
+
+// static
+void UbwcConverter::Warm(bool wait) {
+    static std::once_flag sOnce;
+    static std::shared_future<void> sDone;
+    std::call_once(sOnce, [] { sDone = std::async(std::launch::async, WarmUp).share(); });
+    if (wait) sDone.wait();
+}
+
+// static
+void UbwcConverter::WarmUp() {
+    std::shared_ptr<UbwcConverter> converter = Get();
+    std::shared_ptr<C2Allocator> allocator;
+    if (!converter || GetCodec2PlatformAllocatorStore()->fetchAllocator(
+                              C2PlatformAllocatorStore::GRALLOC, &allocator) != C2_OK) {
+        return;
+    }
+    constexpr uint32_t kSize = 64;
+    constexpr uint32_t kNv12Ubwc = 0x7FA30C06;  // HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC
+    std::shared_ptr<C2GraphicAllocation> srcAlloc, dstAlloc;
+    if (allocator->newGraphicAllocation(
+                kSize, kSize, kNv12Ubwc,
+                C2MemoryUsage(C2AndroidMemoryUsage::HW_CODEC_WRITE |
+                              C2AndroidMemoryUsage::HW_TEXTURE_READ),
+                &srcAlloc) != C2_OK ||
+        allocator->newGraphicAllocation(
+                kSize, kSize, HAL_PIXEL_FORMAT_YCBCR_420_888,
+                C2MemoryUsage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE),
+                &dstAlloc) != C2_OK) {
+        ALOGW("No buffers to set up the GPU path");
+        return;
+    }
+    std::shared_ptr<C2GraphicBlock> src = _C2BlockFactory::CreateGraphicBlock(srcAlloc);
+    std::shared_ptr<C2GraphicBlock> dst = _C2BlockFactory::CreateGraphicBlock(dstAlloc);
+    if (!src || !dst) return;
+    const bool ok = converter->convert(src->share(C2Rect(kSize, kSize), C2Fence()),
+                                       /*tenBit=*/false, /*interlaced=*/false, /*bob=*/false, *dst);
+    ALOGI("GPU path set up%s", ok ? "" : " (the blit failed)");
+}
+
 UbwcConverter::UbwcConverter(std::unique_ptr<Api> api) : mApi(std::move(api)) {}
 
 UbwcConverter::~UbwcConverter() = default;
 
 bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool interlaced,
                             bool bob, C2GraphicBlock& dst) {
+    // libC2D2 has one GPU queue for the process.
+    static std::mutex sLock;
+    std::lock_guard<std::mutex> lock(sLock);
     const uint32_t width = src.width();
     const uint32_t height = src.height();
     if (dst.width() < width || dst.height() < height) {
