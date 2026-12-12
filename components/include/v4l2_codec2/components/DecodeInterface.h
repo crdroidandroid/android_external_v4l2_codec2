@@ -28,6 +28,7 @@ enum V4L2DecVendorParamIndex : uint32_t {
     kParamIndexV4L2DecTimestampReorder = C2Param::TYPE_INDEX_VENDOR_START + 0x110A,
     kParamIndexV4L2DecInterlace = C2Param::TYPE_INDEX_VENDOR_START + 0x1127,
     kParamIndexV4L2DecNalLength = C2Param::TYPE_INDEX_VENDOR_START + 0x1129,
+    kParamIndexV4L2DecDeinterlace = C2Param::TYPE_INDEX_VENDOR_START + 0x112A,
 };
 
 struct C2V4L2DecPictureOrderStruct {
@@ -50,6 +51,8 @@ typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecTimestampReorder
 typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecNalLength>
         C2V4L2DecNalLengthTuning;
 typedef C2GlobalParam<C2Info, C2Int32Value, kParamIndexV4L2DecInterlace> C2V4L2DecInterlaceInfo;
+typedef C2GlobalParam<C2Tuning, C2Int32Value, kParamIndexV4L2DecDeinterlace>
+        C2V4L2DecDeinterlaceTuning;
 
 class DecodeInterface : public C2InterfaceHelper {
 public:
@@ -71,6 +74,8 @@ public:
     bool forceLinearOutput() const;
     // qti-ext-dec-interlace: whether the last frame out was interlaced.
     void setInterlaced(bool interlaced);
+    // qti-ext-dec-deinterlace: the client wants progressive frames.
+    bool deinterlace() const;
     // Largest picture the client will feed (adaptive playback), or empty.
     ui::Size getMaxPictureSize() const;
 
@@ -185,6 +190,7 @@ private:
     std::shared_ptr<C2V4L2DecPictureOrderTuning> mPictureOrder;
     std::shared_ptr<C2V4L2DecForceNonUbwcTuning> mForceNonUbwc;
     std::shared_ptr<C2V4L2DecInterlaceInfo> mInterlace;
+    std::shared_ptr<C2V4L2DecDeinterlaceTuning> mDeinterlace;
     std::shared_ptr<C2V4L2DecHeifModeTuning> mHeifMode;
     std::shared_ptr<C2V4L2DecTimestampReorderTuning> mTimestampReorder;
     std::shared_ptr<C2V4L2DecNalLengthTuning> mNalLength;

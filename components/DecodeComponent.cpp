@@ -976,7 +976,7 @@ std::optional<C2ConstGraphicBlock> DecodeComponent::convertTo8Bit(
 }
 
 std::optional<C2ConstGraphicBlock> DecodeComponent::convertFromUbwc(
-        const C2ConstGraphicBlock& src, bool interlaced) {
+        const C2ConstGraphicBlock& src, bool interlaced, bool bob) {
     if (!mOutputBlockPool || !mUbwcConverter) return std::nullopt;
     std::shared_ptr<C2GraphicBlock> dst;
     c2_status_t err = mOutputBlockPool->fetchGraphicBlock(
@@ -986,7 +986,7 @@ std::optional<C2ConstGraphicBlock> DecodeComponent::convertFromUbwc(
         ALOGE("No linear block for a UBWC frame (%d)", err);
         return std::nullopt;
     }
-    if (!mUbwcConverter->convert(src, mUbwcTenBit, interlaced, *dst)) {
+    if (!mUbwcConverter->convert(src, mUbwcTenBit, interlaced, bob, *dst)) {
         ALOGE("Failed to copy a UBWC frame to linear");
         return std::nullopt;
     }
@@ -1033,27 +1033,32 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     }
 
     // Metadata the decoder read from the stream for this frame.
-    const bool interlaced = frame->isInterlaced();
+    bool interlaced = frame->isInterlaced();
     if (frame->getHdrSei()) {
         std::optional<C2HdrStaticMetadataStruct> info = updateStreamHdrStatic(*frame->getHdrSei());
         if (info) mPendingHdrStatic.emplace_back(frameIndex, *info);
     }
 
     C2ConstGraphicBlock constBlock = std::move(frame)->getGraphicBlock();
-    if (interlaced != mLastInterlaced) {
-        ALOGI("Frame %" PRIu64 " is %s", frameIndex, interlaced ? "interlaced" : "progressive");
-        mLastInterlaced = interlaced;
-        mIntfImpl->setInterlaced(interlaced);
-    }
-    mSawInterlaced |= interlaced;
+    // qti-ext-dec-deinterlace: frames copied to linear are bob-deinterlaced
+    // and go out progressive, as on the QCOM decoders. Surface frames keep the
+    // interlace flag, and the display deinterlaces them.
+    const bool bob = interlaced && mConvertUbwc && mIntfImpl->deinterlace();
     if (mConvertUbwc) {
-        std::optional<C2ConstGraphicBlock> linear = convertFromUbwc(constBlock, interlaced);
+        std::optional<C2ConstGraphicBlock> linear = convertFromUbwc(constBlock, interlaced, bob);
         if (!linear) {
             reportError(C2_CORRUPTED);
             return;
         }
         constBlock = std::move(*linear);
     }
+    if (bob) interlaced = false;
+    if (interlaced != mLastInterlaced) {
+        ALOGI("Frame %" PRIu64 " is %s", frameIndex, interlaced ? "interlaced" : "progressive");
+        mLastInterlaced = interlaced;
+        mIntfImpl->setInterlaced(interlaced);
+    }
+    mSawInterlaced |= interlaced;
     if (mSawInterlaced) setGrallocInterlaced(constBlock, interlaced);
     if (mIntfImpl->getPixelFormat() == HAL_PIXEL_FORMAT_YCBCR_420_888) {
         std::optional<C2ConstGraphicBlock> converted = convertTo8Bit(constBlock);

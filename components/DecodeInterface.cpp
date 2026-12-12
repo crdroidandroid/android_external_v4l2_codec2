@@ -409,6 +409,11 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .withFields({C2F(mInterlace, value).inRange(0, 1)})
                          .withSetter(Setter<decltype(*mInterlace)>::NonStrictValueWithNoDeps)
                          .build());
+    addParameter(DefineParam(mDeinterlace, "qti-ext-dec-deinterlace")
+                         .withDefault(new C2V4L2DecDeinterlaceTuning(0))
+                         .withFields({C2F(mDeinterlace, value).inRange(0, 1)})
+                         .withSetter(Setter<decltype(*mDeinterlace)>::NonStrictValueWithNoDeps)
+                         .build());
     addParameter(DefineParam(mHeifMode, "qti-ext-dec-heif-mode")
                          .withDefault(new C2V4L2DecHeifModeTuning(0))
                          .withFields({C2F(mHeifMode, value).inRange(0, 1)})
@@ -724,6 +729,11 @@ DecoderControls DecodeInterface::getDecoderControls() const {
 bool DecodeInterface::forceLinearOutput() const {
     std::lock_guard<std::mutex> lock(mMutex);
     return mForceNonUbwc->value != 0;
+}
+
+bool DecodeInterface::deinterlace() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mDeinterlace->value != 0;
 }
 
 void DecodeInterface::setInterlaced(bool interlaced) {

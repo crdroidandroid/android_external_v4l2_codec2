@@ -97,7 +97,7 @@ UbwcConverter::UbwcConverter(std::unique_ptr<Api> api) : mApi(std::move(api)) {}
 UbwcConverter::~UbwcConverter() = default;
 
 bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool interlaced,
-                            C2GraphicBlock& dst) {
+                            bool bob, C2GraphicBlock& dst) {
     const uint32_t width = src.width();
     const uint32_t height = src.height();
     if (dst.width() < width || dst.height() < height) {
@@ -193,6 +193,8 @@ bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool in
     // as a UBWC frame of half the height: Y metadata, Y, UV metadata, UV.
     const unsigned int colorFmt = tenBit ? COLOR_FMT_NV12_BPP10_UBWC : COLOR_FMT_NV12_UBWC;
     const uint32_t fields = interlaced ? 2 : 1;
+    // Fields drawn: a bob deinterlace draws the top one only.
+    const uint32_t drawn = interlaced && !bob ? 2 : 1;
     const uint32_t fieldHeight = interlaced ? (height + 1) >> 1 : height;
     const size_t yMeta = MSM_MEDIA_ALIGN(VENUS_Y_META_STRIDE(colorFmt, width) *
                                                  VENUS_Y_META_SCANLINES(colorFmt, fieldHeight),
@@ -214,7 +216,7 @@ bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool in
     }
 
     bool ok = true;
-    for (uint32_t field = 0; field < fields && ok; field++) {
+    for (uint32_t field = 0; field < drawn && ok; field++) {
         C2D_YUV_SURFACE_DEF srcDef = {};
         srcDef.format = (tenBit ? C2D_COLOR_FORMAT_420_TP10 : C2D_COLOR_FORMAT_420_NV12) |
                         C2D_FORMAT_UBWC_COMPRESSED;
@@ -229,17 +231,18 @@ bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool in
         srcDef.phys1 = srcPhys(srcUv);
         srcDef.stride1 = VENUS_UV_STRIDE(colorFmt, width);
 
-        // A field goes to every other line of the target, the bottom one
-        // starting a line down.
+        // A woven field goes to every other line of the target, the bottom
+        // one starting a line down. A bob field fills the whole target.
+        const uint32_t dstHeight = drawn == 2 ? fieldHeight : height;
         C2D_YUV_SURFACE_DEF dstDef = {};
         dstDef.format = yuvFormat;
         dstDef.width = width;
-        dstDef.height = fieldHeight;
+        dstDef.height = dstHeight;
         size_t off[3];
         int32_t st[3];
         for (int p = 0; p < planes; p++) {
             off[p] = offset[p] + field * stride[p];
-            st[p] = stride[p] * fields;
+            st[p] = stride[p] * drawn;
         }
         dstDef.plane0 = dstBuf.base() + off[0];
         dstDef.phys0 = dstPhys(off[0]);
@@ -263,13 +266,14 @@ bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool in
         } else {
             C2D_OBJECT object = {};
             object.surface_id = srcId;
+            // A bob field is stretched bilinearly; everything else is a 1:1 copy.
             object.config_mask = C2D_SOURCE_RECT_BIT | C2D_TARGET_RECT_BIT |
-                                 C2D_NO_BILINEAR_BIT | C2D_NO_ANTIALIASING_BIT |
-                                 C2D_ALPHA_BLEND_NONE;
+                                 (dstHeight == fieldHeight ? C2D_NO_BILINEAR_BIT : 0) |
+                                 C2D_NO_ANTIALIASING_BIT | C2D_ALPHA_BLEND_NONE;
             object.source_rect.width = width << 16;
             object.source_rect.height = fieldHeight << 16;
             object.target_rect.width = width << 16;
-            object.target_rect.height = fieldHeight << 16;
+            object.target_rect.height = dstHeight << 16;
             if (mApi->draw(dstId, C2D_TARGET_ROTATE_0, nullptr, 0, 0, &object, 1) !=
                 C2D_STATUS_OK) {
                 ALOGE("c2dDraw failed (%ux%u %s field %u)", width, fieldHeight,

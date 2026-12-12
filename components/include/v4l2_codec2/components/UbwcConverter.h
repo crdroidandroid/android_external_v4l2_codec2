@@ -21,8 +21,11 @@ public:
     static std::unique_ptr<UbwcConverter> Create();
     ~UbwcConverter();
 
-    // |dst| is CPU-mappable, as wide and high as |src|.
-    bool convert(const C2ConstGraphicBlock& src, bool tenBit, bool interlaced, C2GraphicBlock& dst);
+    // |dst| is CPU-mappable, as wide and high as |src|. The two fields of an
+    // interlaced frame are woven, or with |bob| the top field alone is scaled to
+    // the full height (qti-ext-dec-deinterlace).
+    bool convert(const C2ConstGraphicBlock& src, bool tenBit, bool interlaced, bool bob,
+                 C2GraphicBlock& dst);
 
 private:
     struct Api;

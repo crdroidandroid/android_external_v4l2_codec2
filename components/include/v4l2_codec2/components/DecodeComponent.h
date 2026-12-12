@@ -101,9 +101,10 @@ protected:
 
     // Finish callbacks of each method.
     std::optional<C2ConstGraphicBlock> convertTo8Bit(const C2ConstGraphicBlock& src);
-    // Copies a UBWC frame to a linear block for a client that reads frames.
+    // Copies a UBWC frame to a linear block for a client that reads frames,
+    // weaving the fields of an interlaced frame or, with |bob|, deinterlacing it.
     std::optional<C2ConstGraphicBlock> convertFromUbwc(const C2ConstGraphicBlock& src,
-                                                       bool interlaced);
+                                                       bool interlaced, bool bob);
     void onOutputFrameReady(std::unique_ptr<VideoFrame> frame);
     void onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status);
     void onDrainDone(VideoDecoder::DecodeStatus status);
