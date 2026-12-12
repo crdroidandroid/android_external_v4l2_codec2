@@ -479,6 +479,21 @@ bool EncodeComponent::prepareAndEncode(std::unique_ptr<C2Work>& work) {
 
     // The first frame decides how input gets to the device.
     if (!mInputPathChosen) {
+        // UBWC NV12 (a Venus decoder rendering into the input Surface) cannot be read by the CPU,
+        // but the device reads it as it is: the encoder, still without frames, is set up again
+        // for it.
+        const bool ubwc = EncodeInputConverter::isUbwc(inputBlock);
+        if (ubwc != mUbwcInput) {
+            ALOGI("Input is %s: setting the encoder up again", ubwc ? "UBWC" : "linear");
+            mUbwcInput = ubwc;
+            mEncoder.reset();
+            if (!initializeEncoder()) {
+                ALOGE("Failed to set the encoder up for %s input", ubwc ? "UBWC" : "linear");
+                reportError(C2_CORRUPTED);
+                work.reset();
+                return false;
+            }
+        }
         mInputConverter = EncodeInputConverter::create(
                 mEncoder->inputLayout(), mInterface->getInputVisibleSize(),
                 mEncoder->inputBufferCount());
@@ -604,7 +619,7 @@ void EncodeComponent::setListenerTask(const std::shared_ptr<Listener>& listener,
     done->Signal();
 }
 
-bool EncodeComponent::updateEncodingParameters() {
+bool EncodeComponent::updateEncodingParameters(VideoEncoder::InputFrame::Requests* requests) {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
@@ -648,19 +663,19 @@ bool EncodeComponent::updateEncodingParameters() {
     }
     std::vector<C2Param*> resets;
     if (requestKeyFrame && requestKeyFrame.value == C2_TRUE) {
-        mEncoder->requestKeyframe();
+        requests->keyFrame = true;
         requestKeyFrame.value = C2_FALSE;
         resets.push_back(&requestKeyFrame);
     }
     if (ltr && (ltr.markFrame >= 0 || ltr.useFrame >= 0)) {
-        if (ltr.markFrame >= 0) mEncoder->markLtr(static_cast<uint32_t>(ltr.markFrame));
-        if (ltr.useFrame >= 0) mEncoder->useLtr(static_cast<uint32_t>(ltr.useFrame));
+        requests->ltrMark = ltr.markFrame;
+        requests->ltrUse = ltr.useFrame;
         ltr.markFrame = -1;
         ltr.useFrame = -1;
         resets.push_back(&ltr);
     }
     if (frameQp && frameQp.value > 0) {
-        mEncoder->setFrameQp(frameQp.value);
+        requests->frameQp = frameQp.value;
         frameQp.value = 0;
         resets.push_back(&frameQp);
     }
@@ -685,8 +700,10 @@ bool EncodeComponent::encode(int fd, uint32_t offset, uint64_t index, int64_t ti
     ALOGV("Encoding input (index: %" PRIu64 ", timestamp: %" PRId64 ", fd %d + %u)", index,
           timestamp, fd, offset);
 
-    // Update dynamic encoding parameters (bitrate, framerate, key frame) if requested.
-    if (!updateEncodingParameters()) return false;
+    // Update dynamic encoding parameters (bitrate, framerate) and take this frame's requests (key
+    // frame, long-term references, fixed QP).
+    VideoEncoder::InputFrame::Requests requests;
+    if (!updateEncodingParameters(&requests)) return false;
 
     const VideoEncoder::InputLayout layout = mEncoder->inputLayout();
     std::vector<VideoFramePlane> planes = {{layout.stride, offset, layout.sizeImage}};
@@ -694,6 +711,7 @@ bool EncodeComponent::encode(int fd, uint32_t offset, uint64_t index, int64_t ti
                                                             VideoPixelFormat::NV12, index,
                                                             timestamp);
     frame->setRoi(mInterface->getRoiRects());
+    frame->setRequests(requests);
     return mEncoder->encode(std::move(frame));
 }
 
@@ -705,6 +723,7 @@ void EncodeComponent::flush() {
     mEncoder->flush();
     if (mInputConverter) mInputConverter->releaseAll();
     mDroppedFrames.clear();
+    mTilesDone.clear();
 
     // Report all queued work items as aborted.
     std::list<std::unique_ptr<C2Work>> abortedWorkItems;
@@ -744,24 +763,8 @@ void EncodeComponent::fetchOutputBlock(uint32_t size, std::unique_ptr<BitstreamB
     *buffer = std::make_unique<BitstreamBuffer>(std::move(block), 0, size);
 }
 
-void EncodeComponent::onInputBufferDone(uint64_t index) {
-    ALOGV("%s(): Input buffer done (index: %" PRIu64 ")", __func__, index);
+void EncodeComponent::releaseConversion(uint64_t index) {
     ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
-    ALOG_ASSERT(mEncoder);
-
-    // There are no guarantees the input buffers are returned in order, so we need to find the work
-    // item which this buffer belongs to.
-    C2Work* work = getWorkByIndex(index);
-    if (!work) {
-        ALOGE("Failed to find work associated with input buffer %" PRIu64, index);
-        reportError(C2_CORRUPTED);
-        return;
-    }
-
-    // We're done using the input block, release reference to return the block to the client.
-    LOG_ASSERT(!work->input.buffers.empty());
-    work->input.buffers.front().reset();
-
     // Return the conversion buffer. Work waiting for one can go now.
     if (mInputConverter) {
         mInputConverter->release(index);
@@ -790,6 +793,27 @@ void EncodeComponent::onInputBufferDone(uint64_t index) {
             if (eos) mEncoder->drain();
         }
     }
+}
+
+void EncodeComponent::onInputBufferDone(uint64_t index) {
+    ALOGV("%s(): Input buffer done (index: %" PRIu64 ")", __func__, index);
+    ALOG_ASSERT(mEncoderTaskRunner->RunsTasksInCurrentSequence());
+    ALOG_ASSERT(mEncoder);
+
+    // There are no guarantees the input buffers are returned in order, so we need to find the work
+    // item which this buffer belongs to.
+    C2Work* work = getWorkByIndex(index);
+    if (!work) {
+        ALOGE("Failed to find work associated with input buffer %" PRIu64, index);
+        reportError(C2_CORRUPTED);
+        return;
+    }
+
+    // We're done using the input block, release reference to return the block to the client.
+    LOG_ASSERT(!work->input.buffers.empty());
+    work->input.buffers.front().reset();
+
+    releaseConversion(index);
 
     reportDoneWork();
 }
@@ -886,6 +910,30 @@ void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, boo
     if (keyFrame) {
         linearBuffer->setInfo(
                 std::make_shared<C2StreamPictureTypeMaskInfo::output>(0u, C2Config::SYNC_FRAME));
+    }
+
+    // Image grid: every tile but the last goes out on its own as an incomplete work (one buffer
+    // per work), the last one completes the frame's work.
+    if (mTilesPerFrame > 1) {
+        uint32_t& done = mTilesDone[work->input.ordinal.frameIndex.peeku()];
+        if (++done < mTilesPerFrame) {
+            std::unique_ptr<C2Work> tile(new C2Work);
+            tile->input.ordinal = work->input.ordinal;
+            tile->worklets.emplace_back(new C2Worklet);
+            C2Worklet& w = *tile->worklets.front();
+            w.output.ordinal = work->input.ordinal;
+            w.output.flags = C2FrameData::FLAG_INCOMPLETE;
+            w.output.configUpdate = std::move(work->worklets.front()->output.configUpdate);
+            work->worklets.front()->output.configUpdate.clear();
+            w.output.buffers.emplace_back(std::move(linearBuffer));
+            tile->result = C2_OK;
+            tile->workletsProcessed = 1;
+            std::list<std::unique_ptr<C2Work>> tiles;
+            tiles.emplace_back(std::move(tile));
+            mListener->onWorkDone_nb(weak_from_this(), std::move(tiles));
+            return;
+        }
+        mTilesDone.erase(work->input.ordinal.frameIndex.peeku());
     }
     work->worklets.front()->output.buffers.emplace_back(std::move(linearBuffer));
 

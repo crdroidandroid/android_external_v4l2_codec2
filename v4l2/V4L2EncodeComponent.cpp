@@ -7,6 +7,8 @@
 
 #include <v4l2_codec2/v4l2/V4L2EncodeComponent.h>
 
+#include <algorithm>
+
 #include <base/bind_helpers.h>
 
 #include <cutils/properties.h>
@@ -62,6 +64,7 @@ bool V4L2EncodeComponent::initializeEncoder() {
     mLastFrameTime = std::nullopt;
 
     EncoderConfig config = mInterface->getEncoderConfig();
+    config.ubwcInput = mUbwcInput;
 
     // The parameter sets go to the framework as codec config.
     mExtractCSD = isH264Profile(config.profile) ||
@@ -77,6 +80,8 @@ bool V4L2EncodeComponent::initializeEncoder() {
     mBitrate = config.bitrate;
     mFramerate = static_cast<uint32_t>(config.frameRate + 0.5f);
     mReorder = config.bFrames > 0;
+    mTilesPerFrame = std::max(1u, config.tiles);
+    mTilesDone.clear();
 
     mEncoder = V4L2Encoder::create(
             config, ::base::BindRepeating(&V4L2EncodeComponent::fetchOutputBlock, mWeakThis),

@@ -45,6 +45,9 @@ public:
                                                         const ui::Size& visibleSize,
                                                         size_t bufferCount);
 
+    // Whether |block| is a UBWC (compressed) YUV gralloc buffer, which the CPU cannot read.
+    static bool isUbwc(const C2ConstGraphicBlock& block);
+
     // Chooses the path from the first input block. Returns false if the format is not handled.
     bool choosePath(const C2ConstGraphicBlock& block);
     Path path() const { return mPath; }

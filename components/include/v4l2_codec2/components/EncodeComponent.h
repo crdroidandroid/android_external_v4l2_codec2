@@ -27,6 +27,7 @@
 #include <util/C2InterfaceHelper.h>
 #include <v4l2_codec2/common/Common.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
+#include <v4l2_codec2/components/VideoEncoder.h>
 
 namespace android {
 
@@ -96,7 +97,7 @@ protected:
 
     // Update the |mBitrate| and |mFramerate| currently configured on the V4L2 device, to match the
     // values requested by the codec 2.0 framework.
-    bool updateEncodingParameters();
+    bool updateEncodingParameters(VideoEncoder::InputFrame::Requests* requests);
 
     // Schedule the next encode operation on the V4L2 device.
     void scheduleNextEncodeTask();
@@ -108,6 +109,8 @@ protected:
     // Fetch a new output buffer from the output block pool with specified |size|.
     void fetchOutputBlock(uint32_t size, std::unique_ptr<BitstreamBuffer>* buffer);
 
+    // Returns frame |index|'s conversion buffer and lets work waiting for one go.
+    void releaseConversion(uint64_t index);
     // Called on the encoder thread when the encoder is done using an input buffer.
     void onInputBufferDone(uint64_t index);
     // Called on the encoder thread when an output buffer is ready.
@@ -165,10 +168,15 @@ protected:
     std::unique_ptr<EncodeInputConverter> mInputConverter;
     // Whether the input path was chosen (on the first frame).
     bool mInputPathChosen = false;
+    // The encoder reads UBWC NV12 input (chosen from the first input frame).
+    bool mUbwcInput = false;
     // Frames whose input buffer was dropped by the encoder without an output buffer.
     std::set<uint64_t> mDroppedFrames;
     // B frames are configured: output arrives in decode order.
     bool mReorder = false;
+    // Image grid: the bitstream buffers (tiles) each input frame gives, and those out so far.
+    uint32_t mTilesPerFrame = 1;
+    std::unordered_map<uint64_t, uint32_t> mTilesDone;
 
     // The bitrate currently configured on the v4l2 device.
     uint32_t mBitrate = 0;

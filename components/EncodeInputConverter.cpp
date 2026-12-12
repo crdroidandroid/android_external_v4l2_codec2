@@ -11,7 +11,11 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <system/graphics.h>
+
+#include <C2AllocatorGralloc.h>
 #include <C2PlatformSupport.h>
+#include <gr_priv_handle.h>
 #include <libyuv.h>
 #include <log/log.h>
 
@@ -59,7 +63,40 @@ std::unique_ptr<EncodeInputConverter> EncodeInputConverter::create(
             new EncodeInputConverter(layout, visibleSize, std::max<size_t>(bufferCount, 2)));
 }
 
+// static
+bool EncodeInputConverter::isUbwc(const C2ConstGraphicBlock& block) {
+    native_handle_t* handle = UnwrapNativeCodec2GrallocHandle(block.handle());
+    if (handle == nullptr) return false;
+    bool ubwc = false;
+    if (private_handle_t::validate(handle) == 0) {
+        const auto* ph = reinterpret_cast<const private_handle_t*>(handle);
+        const bool rgb = ph->format == HAL_PIXEL_FORMAT_RGBA_8888 ||
+                         ph->format == HAL_PIXEL_FORMAT_RGBX_8888 ||
+                         ph->format == HAL_PIXEL_FORMAT_BGRA_8888;
+        ubwc = !rgb && (ph->flags & (private_handle_t::PRIV_FLAGS_UBWC_ALIGNED |
+                                     private_handle_t::PRIV_FLAGS_UBWC_ALIGNED_PI));
+        if (ubwc) ALOGI("UBWC input: format %#x, %d bytes", ph->format, ph->size);
+    }
+    native_handle_delete(handle);
+    return ubwc;
+}
+
 bool EncodeInputConverter::choosePath(const C2ConstGraphicBlock& block) {
+    if (mLayout.ubwc) {
+        // The device reads the compressed frame as it is: it must be the size it expects.
+        const C2Handle* handle = block.handle();
+        const off_t size = (handle && handle->numFds > 0) ? lseek(handle->data[0], 0, SEEK_END)
+                                                         : -1;
+        if (size < static_cast<off_t>(mLayout.sizeImage)) {
+            ALOGE("UBWC input of %jd bytes, the device reads %u", static_cast<intmax_t>(size),
+                  mLayout.sizeImage);
+            return false;
+        }
+        mPath = Path::DIRECT;
+        mDirectOffset = 0;
+        ALOGI("input %ux%u UBWC NV12 -> DIRECT", mVisibleSize.width, mVisibleSize.height);
+        return true;
+    }
     const uint32_t w = mVisibleSize.width;
     const uint32_t h = mVisibleSize.height;
     const C2GraphicView view = block.map().get();

@@ -17,6 +17,8 @@ struct V4L2ComponentName {
     static const std::string kVP8Encoder;
     static const std::string kVP9Encoder;
     static const std::string kHEVCEncoder;
+    // HEVC still images in a tile grid (image/vnd.android.heic).
+    static const std::string kHEICEncoder;
 
     static const std::string kH264Decoder;
     static const std::string kVP8Decoder;

@@ -44,9 +44,6 @@ public:
     bool setPeakBitrate(uint32_t peakBitrate) override;
     bool setFramerate(uint32_t framerate) override;
     void requestKeyframe() override;
-    void markLtr(uint32_t id) override;
-    void useLtr(uint32_t idMask) override;
-    void setFrameQp(int32_t qp) override;
     InputLayout inputLayout() const override { return mDeviceInputLayout; }
     size_t inputBufferCount() const override { return mInputBufferCount; }
 
@@ -94,8 +91,10 @@ private:
     void onDrainDone(bool done);
 
     // Configure input format on the V4L2 device.
-    bool configureInputFormat();
+    bool configureInputFormat(bool ubwc);
     // Configure output format on the V4L2 device.
+    // Sets the frame's own requests (key frame, LTR, fixed QP) just before it is queued.
+    bool applyFrameRequests(const InputFrame::Requests& r);
     bool configureOutputFormat(C2Config::profile_t outputProfile);
     // Configure the session controls for |config| on the V4L2 device.
     bool configureDevice(const EncoderConfig& config);
@@ -150,6 +149,9 @@ private:
 
     // The video stream's visible size.
     ui::Size mVisibleSize;
+    // Clockwise rotation of the input (0, 90, 180, 270).
+    int32_t mRotation = 0;
+    bool mGrid = false;
     // The video stream's coded size.
     ui::Size mInputCodedSize;
     // The input layout configured on the V4L2 device.

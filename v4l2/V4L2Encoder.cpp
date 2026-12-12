@@ -34,6 +34,11 @@ namespace {
 #define V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR (V4L2_CID_MPEG_BASE + 644)
 #endif
 
+// msm_vidc UBWC NV12 (V4L2_PIX_FMT_NV12_UBWC), the layout of the QTI gralloc UBWC NV12 buffers.
+constexpr uint32_t kV4L2PixFmtNV12Ubwc = v4l2_fourcc('Q', '1', '2', '8');
+// msm_vidc NV12 with 512-aligned stride and scanlines (V4L2_PIX_FMT_NV12_512).
+constexpr uint32_t kV4L2PixFmtNV12_512 = v4l2_fourcc('Q', '5', '1', '2');
+
 // Controls of the Qualcomm video driver (msm_vidc_utils.h), passed through by its standard node.
 constexpr uint32_t kVidcBase = V4L2_CTRL_CLASS_MPEG | 0x2000;
 constexpr uint32_t kVidcIntraRefreshRandom = kVidcBase + 13;
@@ -316,25 +321,26 @@ void V4L2Encoder::requestKeyframe() {
     mKeyFrameRequested = true;
 }
 
-void V4L2Encoder::markLtr(uint32_t id) {
-    setCtrl(mStdRc ? V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX : kVidcMarkLtrFrame,
-            static_cast<int32_t>(id));
-}
-
-void V4L2Encoder::useLtr(uint32_t idMask) {
-    setCtrl(mStdRc ? V4L2_CID_MPEG_VIDEO_USE_LTR_FRAMES : kVidcUseLtrFrame,
-            static_cast<int32_t>(idMask));
-}
-
-void V4L2Encoder::setFrameQp(int32_t qp) {
-    // The I frame QP is the one the firmware takes while running.
-    if (mStdRc && mH264) {
-        setCtrl(V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, qp);
-    } else if (mStdRc && mVp8) {
-        setCtrl(V4L2_CID_MPEG_VIDEO_VPX_I_FRAME_QP, qp);
-    } else {
-        setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, qp);
+bool V4L2Encoder::applyFrameRequests(const InputFrame::Requests& r) {
+    if (r.keyFrame) mKeyFrameRequested = true;
+    // Long-term references and the fixed QP apply to the next frame queued, which is this one.
+    if (r.ltrMark >= 0) {
+        setCtrl(mStdRc ? V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX : kVidcMarkLtrFrame, r.ltrMark);
     }
+    if (r.ltrUse >= 0) {
+        setCtrl(mStdRc ? V4L2_CID_MPEG_VIDEO_USE_LTR_FRAMES : kVidcUseLtrFrame, r.ltrUse);
+    }
+    if (r.frameQp > 0) {
+        // The I frame QP is the one the firmware takes while running.
+        if (mStdRc && mH264) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, r.frameQp);
+        } else if (mStdRc && mVp8) {
+            setCtrl(V4L2_CID_MPEG_VIDEO_VPX_I_FRAME_QP, r.frameQp);
+        } else {
+            setCtrl(V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, r.frameQp);
+        }
+    }
+    return true;
 }
 
 VideoPixelFormat V4L2Encoder::inputFormat() const {
@@ -399,6 +405,8 @@ bool V4L2Encoder::initialize(const EncoderConfig& config, c2_status_t* status) {
 
     mVisibleSize = config.visibleSize;
     mProfile = config.profile;
+    mRotation = config.rotation;
+    mGrid = config.gridSize > 0;
     mKeyFrameRequested = false;
     *status = C2_CORRUPTED;
 
@@ -438,12 +446,20 @@ bool V4L2Encoder::initialize(const EncoderConfig& config, c2_status_t* status) {
         return false;
     }
 
+    // An image grid (HEIC) changes how the driver sizes both queues: it goes first. The CAPTURE
+    // format keeps the whole image size; the driver programs 512x512 tiles itself and gives one
+    // bitstream buffer per tile.
+    if (config.gridSize > 0 && !setCtrl(kVidcImgGridSize, static_cast<int32_t>(config.gridSize),
+                                        true)) {
+        return false;
+    }
+
     // The coded format first: it decides what the input queue accepts.
     if (!configureOutputFormat(config.profile)) {
         *status = errnoToStatus(errno);
         return false;
     }
-    if (!configureInputFormat()) {
+    if (!configureInputFormat(config.ubwcInput)) {
         *status = errnoToStatus(errno);
         return false;
     }
@@ -502,7 +518,9 @@ void V4L2Encoder::handleEncodeRequest() {
         return;
     }
 
-    // A key frame on request; the periodic ones come from the GOP size.
+    // This frame's own requests, then a key frame on request; the periodic ones come from the
+    // GOP size.
+    applyFrameRequests(encodeRequest.video_frame->requests());
     if (mKeyFrameRequested) {
         mKeyFrameRequested = false;
         if (!setCtrl(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1)) {
@@ -646,16 +664,21 @@ void V4L2Encoder::onDrainDone(bool done) {
     }
 }
 
-bool V4L2Encoder::configureInputFormat() {
-    ALOGV("%s()", __func__);
+bool V4L2Encoder::configureInputFormat(bool ubwc) {
+    ALOGV("%s(ubwc %d)", __func__, ubwc);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
     ALOG_ASSERT(!mInputQueue->isStreaming());
 
-    // One plane of NV12; the device chooses stride and scanlines.
-    std::optional<struct v4l2_format> format =
-            mInputQueue->setFormat(V4L2_PIX_FMT_NV12, mVisibleSize, 0, 0);
-    if (!format) {
-        ALOGE("Failed to set the NV12 input format (errno %d)", errno);
+    // One plane of NV12 (or UBWC NV12, the same as the QTI gralloc lays it out); the device
+    // chooses stride and scanlines.
+    // An image grid reads whole 512x512 tiles: the input planes are padded to 512 (NV12_512),
+    // as the QTI HEIC encoder feeds them, or the firmware reads past the buffer end.
+    const uint32_t fourcc = ubwc ? kV4L2PixFmtNV12Ubwc
+                                 : mGrid ? kV4L2PixFmtNV12_512 : V4L2_PIX_FMT_NV12;
+    std::optional<struct v4l2_format> format = mInputQueue->setFormat(fourcc, mVisibleSize, 0, 0);
+    if (!format || format->fmt.pix_mp.pixelformat != fourcc) {
+        ALOGE("Failed to set the %s input format (errno %d)", fourccToString(fourcc).c_str(),
+              errno);
         return false;
     }
     const v4l2_pix_format_mplane& pix = format->fmt.pix_mp;
@@ -667,6 +690,7 @@ bool V4L2Encoder::configureInputFormat() {
     mDeviceInputLayout.stride = pix.plane_fmt[0].bytesperline;
     mDeviceInputLayout.scanlines = pix.height;
     mDeviceInputLayout.sizeImage = pix.plane_fmt[0].sizeimage;
+    mDeviceInputLayout.ubwc = ubwc;
     if (mDeviceInputLayout.sizeImage <
         mDeviceInputLayout.stride * mDeviceInputLayout.scanlines * 3 / 2) {
         ALOGE("Input size image %u too small for stride %u x %u", mDeviceInputLayout.sizeImage,
@@ -710,9 +734,13 @@ bool V4L2Encoder::configureOutputFormat(C2Config::profile_t outputProfile) {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
     ALOG_ASSERT(!mOutputQueue->isStreaming());
 
-    // sizeimage 0: the driver's own bitstream buffer size.
+    // sizeimage 0: the driver's own bitstream buffer size. A quarter turn swaps the coded size.
+    ui::Size codedSize = mVisibleSize;
+    if (mRotation == 90 || mRotation == 270) {
+        codedSize = ui::Size(mVisibleSize.height, mVisibleSize.width);
+    }
     auto format = mOutputQueue->setFormat(V4L2Device::c2ProfileToV4L2PixFmt(outputProfile, false),
-                                          mVisibleSize, 0);
+                                          codedSize, 0);
     if (!format) {
         ALOGE("Failed to set output format to %s (errno %d)", profileToString(outputProfile),
               errno);
@@ -947,14 +975,14 @@ bool V4L2Encoder::configureDevice(const EncoderConfig& c) {
                               : V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
     }
     if (c.vbvDelayMs > 0) setCtrl(V4L2_CID_MPEG_VIDEO_VBV_DELAY, static_cast<int32_t>(c.vbvDelayMs));
-    if (c.gridSize > 0) setCtrl(kVidcImgGridSize, static_cast<int32_t>(c.gridSize));
     // Regions of interest have to be enabled before streaming: one neutral rectangle does it.
     mRoi = false;
     if (c.roi && (h264 || hevc) && mDevice->isCtrlExposed(kVidcRoiRects)) {
         mRoi = setRoiRects({{0, 0, 16, 16, 0}});
         ALOGI("regions of interest %s", mRoi ? "on" : "unavailable");
     }
-    if (c.priority >= 0) setCtrl(kVidcPriority, c.priority);
+    // Codec2 priority 0 is real time, 1 best effort; the driver's control is a real-time switch.
+    if (c.priority >= 0) setCtrl(kVidcPriority, c.priority == 0 ? 1 : 0);
     if (c.operatingRate > 0) {
         // Q16 frames per second.
         setCtrl(kVidcOperatingRate,
@@ -1236,6 +1264,11 @@ bool V4L2Encoder::createInputBuffers() {
     }
 
     mInputBuffers.resize(mInputQueue->allocatedBuffersCount());
+    // The driver may give more buffers than asked for (its minimum, more for B frames or high
+    // frame rates). The firmware keeps some input frames back (B frames wait for their forward
+    // reference), so the client needs as many frames in flight as there are buffers: report the
+    // real count, which also sizes the input converter's pool.
+    mInputBufferCount = mInputBuffers.size();
     return true;
 }
 

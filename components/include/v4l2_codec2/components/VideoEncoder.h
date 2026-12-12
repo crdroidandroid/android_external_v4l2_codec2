@@ -64,8 +64,12 @@ struct EncoderConfig {
     int32_t entropyMode = -1;
     // VBV/HRD buffer in milliseconds, 0 = driver default.
     uint32_t vbvDelayMs = 0;
-    // Image grid (HEIC tiles), 0 = off.
+    // Image grid (HEIC tiles), 0 = off, and the tiles (outputs) each input frame gives.
     uint32_t gridSize = 0;
+    uint32_t tiles = 1;
+    // Input frames are UBWC NV12 (a Venus decoder rendering to the input Surface): the device
+    // reads them compressed, as they are.
+    bool ubwcInput = false;
     // Operating rate in frames per second, 0 = follow the frame rate.
     float operatingRate = 0.0f;
     // Real-time priority (0) or best effort (1); -1 = driver default.
@@ -85,6 +89,7 @@ public:
         uint32_t stride = 0;
         uint32_t scanlines = 0;
         uint32_t sizeImage = 0;
+        bool ubwc = false;  // UBWC NV12: frames go to the device as they are
     };
     static constexpr VideoPixelFormat kInputPixelFormat = VideoPixelFormat::NV12;
     // A region of interest in visible-frame pixels and its QP offset (negative: better quality).
@@ -113,6 +118,17 @@ public:
         // Regions of interest for this frame.
         const std::vector<RoiRect>& roi() const { return mRoi; }
         void setRoi(std::vector<RoiRect> roi) { mRoi = std::move(roi); }
+        // Requests that apply to this frame only, set on the device when it is queued: a key
+        // frame, the long-term reference to mark it as (-1 = none), the long-term references it
+        // may use (bitmask, -1 = no change) and a fixed QP (0 = rate control).
+        struct Requests {
+            bool keyFrame = false;
+            int32_t ltrMark = -1;
+            int32_t ltrUse = -1;
+            int32_t frameQp = 0;
+        };
+        const Requests& requests() const { return mRequests; }
+        void setRequests(const Requests& r) { mRequests = r; }
 
     private:
         const std::vector<int> mFds;
@@ -121,6 +137,7 @@ public:
         uint64_t mIndex = 0;
         int64_t mTimestamp = 0;
         std::vector<RoiRect> mRoi;
+        Requests mRequests;
     };
 
     using FetchOutputBufferCB =
@@ -153,11 +170,6 @@ public:
     virtual bool setFramerate(uint32_t framerate) = 0;
     // Request the next frame encoded to be a key frame, will affect the next non-processed frame.
     virtual void requestKeyframe() = 0;
-    // Mark the next frame as long-term reference |id|, or encode it from reference |id|.
-    virtual void markLtr(uint32_t /*id*/) {}
-    virtual void useLtr(uint32_t /*idMask*/) {}
-    // Encode the next frame at a fixed QP (rate control off for that frame).
-    virtual void setFrameQp(int32_t /*qp*/) {}
     // The layout input frames must have to be encoded without a copy.
     virtual InputLayout inputLayout() const { return {}; }
     // Number of buffers the device input queue holds.

@@ -66,6 +66,9 @@ constexpr uint32_t kMinBitrate = 4096;
 // The smallest and largest frames Venus encodes as video (HEIC tiles go beyond 4096).
 constexpr uint32_t kMinDimension = 96;
 constexpr uint32_t kMaxDimension = 4096;
+// HEIC: images up to 8192 a side (the firmware's grid goes further), coded as 512x512 tiles.
+constexpr uint32_t kMaxHeicDimension = 8192;
+constexpr uint32_t kHeicTile = 512;
 // Constant quality range and default (msm_vidc COMPRESSION_QUALITY).
 constexpr uint32_t kDefaultQuality = 80;
 // QP range of H.264 and HEVC; VP8 uses 0-127 in the firmware but the same C2 range.
@@ -73,6 +76,8 @@ constexpr int32_t kMinQp = 0;
 constexpr int32_t kMaxQp = 51;
 // Hierarchical P layers and LTR frames the firmware supports.
 constexpr uint32_t kMaxTemporalLayers = 6;
+// B frames between reference frames (msm_venc MAX_NUM_B_FRAMES).
+constexpr uint32_t kMaxBFrames = 1;
 constexpr int32_t kMaxLtrFrames = 2;
 
 // Vendor parameters take any value the field ranges allow.
@@ -284,6 +289,68 @@ C2R EncodeInterface::LayeringSetter(bool /*mayBlock*/,
     return C2R::Ok();
 }
 
+// The B frames between reference frames a GOP asks for (its P|B layer).
+static uint32_t gopBFrames(const C2StreamGopTuning::output& gop) {
+    for (size_t i = 0; i < gop.flexCount(); ++i) {
+        const C2GopLayerStruct& layer = gop.m.values[i];
+        if (layer.type_ == C2Config::picture_type_t(C2Config::P_FRAME | C2Config::B_FRAME)) {
+            return layer.count;
+        }
+    }
+    return 0;
+}
+
+// static
+C2R EncodeInterface::GopSetter(bool /*mayBlock*/, C2P<C2StreamGopTuning::output>& me) {
+    for (size_t i = 0; i < me.v.flexCount(); ++i) {
+        const C2GopLayerStruct& layer = me.v.m.values[i];
+        if (layer.type_ == C2Config::picture_type_t(C2Config::P_FRAME | C2Config::B_FRAME) &&
+            layer.count > kMaxBFrames) {
+            me.set().m.values[i].count = kMaxBFrames;
+        }
+    }
+    return C2R::Ok();
+}
+
+// static
+C2R EncodeInterface::InputDelaySetter(bool /*mayBlock*/,
+                                      C2P<C2PortActualDelayTuning::input>& me,
+                                      const C2P<C2StreamGopTuning::output>& gop) {
+    me.set().value = std::min(gopBFrames(gop.v), kMaxBFrames);
+    return C2R::Ok();
+}
+
+// static
+C2R EncodeInterface::RotationSetter(bool /*mayBlock*/, C2P<C2StreamRotationInfo::input>& me) {
+    // Quarter turns only, normalised to 0-270.
+    int32_t v = ((me.v.value % 360) + 360) % 360;
+    if (v % 90) v = 0;
+    me.set().value = v;
+    me.set().flip = me.v.flip ? 1 : 0;
+    return C2R::Ok();
+}
+
+// static
+C2R EncodeInterface::TileLayoutSetter(bool /*mayBlock*/, C2P<C2StreamTileLayoutInfo::output>& me,
+                                      const C2P<C2StreamPictureSizeInfo::input>& size) {
+    // The firmware's grid: 512x512 tiles over the whole image, left to right then down. An image
+    // that fits one tile is coded as it is.
+    const uint32_t w = size.v.width, h = size.v.height;
+    if (w <= kHeicTile && h <= kHeicTile) {
+        me.set().tile.width = w;
+        me.set().tile.height = h;
+        me.set().columnCount = 1;
+        me.set().rowCount = 1;
+    } else {
+        me.set().tile.width = kHeicTile;
+        me.set().tile.height = kHeicTile;
+        me.set().columnCount = (w + kHeicTile - 1) / kHeicTile;
+        me.set().rowCount = (h + kHeicTile - 1) / kHeicTile;
+    }
+    me.set().order = C2Config::SCAN_LEFT_TO_RIGHT_THEN_DOWN;
+    return C2R::Ok();
+}
+
 EncodeInterface::EncodeInterface(const C2String& name, std::shared_ptr<C2ReflectorHelper> helper,
                                  const SupportedCapabilities& caps)
       : C2InterfaceHelper(std::move(helper)) {
@@ -296,6 +363,7 @@ EncodeInterface::EncodeInterface(const C2String& name, std::shared_ptr<C2Reflect
 
 void EncodeInterface::Initialize(const C2String& name, const SupportedCapabilities& caps) {
     mCodec = caps.codec;
+    mHeic = caps.codec == VideoCodec::HEVC && name.find(".heic.") != std::string::npos;
 
     // Note: unsigned int is used here, since std::vector<C2Config::profile_t> cannot convert to
     // std::vector<unsigned int> required by the c2 framework below.
@@ -349,10 +417,11 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
         return;
     }
 
-    const uint32_t maxWidth =
+    uint32_t maxWidth =
             std::clamp(static_cast<uint32_t>(maxSize.width), kMinDimension, kMaxDimension);
-    const uint32_t maxHeight =
+    uint32_t maxHeight =
             std::clamp(static_cast<uint32_t>(maxSize.height), kMinDimension, kMaxDimension);
+    if (mHeic) maxWidth = maxHeight = kMaxHeicDimension;
 
     // Special note: the order of addParameter matters if your setters are dependent on other
     //               parameters. Please make sure the dependent parameters are added prior to the
@@ -386,12 +455,15 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
                          .build());
 
     // Venus does constant quality for HEVC only (msm_venc refuses it for other codecs).
+    // HEIC is constant quality only.
     std::vector<uint32_t> modes = {C2Config::BITRATE_CONST,
                                                    C2Config::BITRATE_VARIABLE};
     if (caps.codec == VideoCodec::HEVC) modes.push_back(C2Config::BITRATE_IGNORE);
+    if (mHeic) modes = {C2Config::BITRATE_IGNORE};
     addParameter(DefineParam(mBitrateMode, C2_PARAMKEY_BITRATE_MODE)
                          .withDefault(new C2StreamBitrateModeTuning::output(
-                                 0u, C2Config::BITRATE_VARIABLE))
+                                 0u, mHeic ? C2Config::BITRATE_IGNORE
+                                           : C2Config::BITRATE_VARIABLE))
                          .withFields({C2F(mBitrateMode, value).oneOf(modes)})
                          .withSetter(Setter<decltype(*mBitrateMode)>::StrictValueWithNoDeps)
                          .build());
@@ -427,7 +499,7 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
                                          mBitrate)
                              .build());
     } else if (caps.codec == VideoCodec::HEVC) {
-        outputMime = MEDIA_MIMETYPE_VIDEO_HEVC;
+        outputMime = mHeic ? MEDIA_MIMETYPE_IMAGE_ANDROID_HEIC : MEDIA_MIMETYPE_VIDEO_HEVC;
         std::vector<unsigned int> levels = {
                 C2Config::LEVEL_HEVC_MAIN_1,   C2Config::LEVEL_HEVC_MAIN_2,
                 C2Config::LEVEL_HEVC_MAIN_2_1, C2Config::LEVEL_HEVC_MAIN_3,
@@ -596,7 +668,48 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
                                           C2F(mLayering, m.bitrateRatios).inRange(0., 1.)})
                              .withSetter(LayeringSetter)
                              .build());
+        // B frames (MediaFormat max-bframes). The firmware takes one, under VBR, for H.264
+        // Main/High and HEVC without layers or LTR, and drops it otherwise.
+        addParameter(DefineParam(mGop, C2_PARAMKEY_GOP)
+                             .withDefault(C2StreamGopTuning::output::AllocShared(0 /* flexCount */,
+                                                                                 0u /* stream */))
+                             .withFields({C2F(mGop, m.values[0].type_).any(),
+                                          C2F(mGop, m.values[0].count).any()})
+                             .withSetter(GopSetter)
+                             .build());
+        addParameter(DefineParam(mInputDelay, C2_PARAMKEY_INPUT_DELAY)
+                             .withDefault(new C2PortActualDelayTuning::input(0))
+                             .withFields({C2F(mInputDelay, value).inRange(0, kMaxBFrames)})
+                             .calculatedAs(InputDelaySetter, mGop)
+                             .build());
     }
+
+    if (mHeic) {
+        auto tiles = std::make_shared<C2StreamTileLayoutInfo::output>(0u);
+        tiles->tile.width = kHeicTile;
+        tiles->tile.height = kHeicTile;
+        tiles->columnCount = 1u;
+        tiles->rowCount = 1u;
+        tiles->order = C2Config::SCAN_LEFT_TO_RIGHT_THEN_DOWN;
+        addParameter(DefineParam(mTileLayout, C2_PARAMKEY_TILE_LAYOUT)
+                             .withDefault(tiles)
+                             .withFields({C2F(mTileLayout, tile.width).any(),
+                                          C2F(mTileLayout, tile.height).any(),
+                                          C2F(mTileLayout, columnCount).any(),
+                                          C2F(mTileLayout, rowCount).any(),
+                                          C2F(mTileLayout, order).any()})
+                             .withSetter(TileLayoutSetter, mInputVisibleSize)
+                             .build());
+    }
+
+    // Rotation and mirroring of the input before encoding (MediaFormat rotation-degrees,
+    // horizontal flip), done by the hardware.
+    addParameter(DefineParam(mRotation, C2_PARAMKEY_ROTATION)
+                         .withDefault(new C2StreamRotationInfo::input(0u, 0))
+                         .withFields({C2F(mRotation, value).inRange(-360, 360),
+                                      C2F(mRotation, flip).inRange(0, 1)})
+                         .withSetter(RotationSetter)
+                         .build());
 
     addParameter(DefineParam(mLowLatency, C2_PARAMKEY_LOW_LATENCY_MODE)
                          .withDefault(new C2GlobalLowLatencyModeTuning(false))
@@ -750,6 +863,15 @@ EncoderConfig EncodeInterface::getEncoderConfig() const {
             c.maxQpB = q.max;
         }
     }
+    if (mHeic && mTileLayout) {
+        c.tiles = mTileLayout->columnCount * mTileLayout->rowCount;
+        if (c.tiles > 1) c.gridSize = 1;
+        c.bitrateMode = C2Config::BITRATE_IGNORE;
+    }
+    if (mGop) c.bFrames = std::min(gopBFrames(*mGop), kMaxBFrames);
+    // C2 rotation is counter-clockwise, the device's is clockwise.
+    c.rotation = (360 - mRotation->value) % 360;
+    c.hFlip = mRotation->flip != 0;
     if (mLayering && mLayering->m.layerCount > 1) {
         c.temporalLayers = mLayering->m.layerCount;
         for (size_t i = 0; i < mLayering->flexCount(); ++i) {

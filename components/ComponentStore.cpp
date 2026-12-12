@@ -233,6 +233,12 @@ std::shared_ptr<const C2Component::Traits> ComponentStore::getTraits(const C2Str
         break;
     }
 
+    // HEVC still images in a tile grid.
+    if (decl.kind == C2Component::KIND_ENCODER && name.find(".heic.") != std::string::npos) {
+        traits->domain = C2Component::DOMAIN_IMAGE;
+        traits->mediaType = MEDIA_MIMETYPE_IMAGE_ANDROID_HEIC;
+    }
+
     mCachedTraits.emplace(name, traits);
     return traits;
 }

@@ -150,11 +150,19 @@ protected:
     static C2R PictureQuantizationSetter(bool mayBlock,
                                          C2P<C2StreamPictureQuantizationTuning::output>& me);
     static C2R LayeringSetter(bool mayBlock, C2P<C2StreamTemporalLayeringTuning::output>& me);
+    static C2R GopSetter(bool mayBlock, C2P<C2StreamGopTuning::output>& me);
+    static C2R InputDelaySetter(bool mayBlock, C2P<C2PortActualDelayTuning::input>& me,
+                                const C2P<C2StreamGopTuning::output>& gop);
+    static C2R RotationSetter(bool mayBlock, C2P<C2StreamRotationInfo::input>& me);
+    static C2R TileLayoutSetter(bool mayBlock, C2P<C2StreamTileLayoutInfo::output>& me,
+                                const C2P<C2StreamPictureSizeInfo::input>& size);
 
     static C2R IntraRefreshPeriodSetter(bool mayBlock,
                                         C2P<C2StreamIntraRefreshTuning::output>& period);
 
     VideoCodec mCodec = VideoCodec::H264;
+    // HEVC still images (HEIC): constant quality, a 512x512 tile grid done by the firmware.
+    bool mHeic = false;
 
     // Constant parameters
 
@@ -198,6 +206,14 @@ protected:
     std::shared_ptr<C2StreamPictureQuantizationTuning::output> mPictureQuantization;
     // Temporal layering (hierarchical P).
     std::shared_ptr<C2StreamTemporalLayeringTuning::output> mLayering;
+    // GOP structure: B frames between reference frames (max-bframes), and the input delay they
+    // cost.
+    std::shared_ptr<C2StreamGopTuning::output> mGop;
+    std::shared_ptr<C2PortActualDelayTuning::input> mInputDelay;
+    // Rotation (counter-clockwise) and horizontal flip of the input.
+    std::shared_ptr<C2StreamRotationInfo::input> mRotation;
+    // HEIC: the tiles each image is coded as.
+    std::shared_ptr<C2StreamTileLayoutInfo::output> mTileLayout;
     // Low-latency mode, operating rate and priority.
     std::shared_ptr<C2GlobalLowLatencyModeTuning> mLowLatency;
     std::shared_ptr<C2OperatingRateTuning> mOperatingRate;
