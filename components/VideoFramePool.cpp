@@ -101,8 +101,11 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
     uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
     if (isSecure) {
         usage |= C2MemoryUsage::READ_PROTECTED;
-    } else if (blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC) {
-        // CPU access to buffers is only required in byte buffer mode.
+    } else if (blockPool->getAllocatorId() == C2PlatformAllocatorStore::GRALLOC &&
+               pixelFormat != HalPixelFormat::NV12_UBWC &&
+               pixelFormat != HalPixelFormat::TP10_UBWC) {
+        // CPU access to buffers is only required in byte buffer mode, and
+        // UBWC frames are copied to linear ones by the GPU, never read.
         usage |= C2MemoryUsage::CPU_READ;
     }
     const C2MemoryUsage memoryUsage(usage);

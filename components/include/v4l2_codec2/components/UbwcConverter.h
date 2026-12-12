@@ -1,0 +1,36 @@
+// Copyright 2026 ergdevops
+// SPDX-License-Identifier: BSD-3-Clause
+
+#ifndef ANDROID_V4L2_CODEC2_COMPONENTS_UBWC_CONVERTER_H
+#define ANDROID_V4L2_CODEC2_COMPONENTS_UBWC_CONVERTER_H
+
+#include <memory>
+
+#include <C2Buffer.h>
+
+namespace android {
+
+// Copies Venus UBWC frames (NV12 or 10-bit TP10) into linear 8-bit YUV 4:2:0
+// blocks with the C2D blit API (libC2D2.so), for clients that read the frames
+// of a stream the decoder only outputs in UBWC (interlaced H.264, MPEG-2).
+// An interlaced frame holds its two fields as separate UBWC images; they are
+// woven into alternate lines of the target.
+class UbwcConverter {
+public:
+    // Returns nullptr if libC2D2.so is unavailable.
+    static std::unique_ptr<UbwcConverter> Create();
+    ~UbwcConverter();
+
+    // |dst| is CPU-mappable, as wide and high as |src|.
+    bool convert(const C2ConstGraphicBlock& src, bool tenBit, bool interlaced, C2GraphicBlock& dst);
+
+private:
+    struct Api;
+    explicit UbwcConverter(std::unique_ptr<Api> api);
+
+    const std::unique_ptr<Api> mApi;
+};
+
+}  // namespace android
+
+#endif  // ANDROID_V4L2_CODEC2_COMPONENTS_UBWC_CONVERTER_H

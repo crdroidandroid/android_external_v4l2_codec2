@@ -24,6 +24,7 @@ cc_library {
         "EncodeComponent.cpp",
         "EncodeInputConverter.cpp",
         "EncodeInterface.cpp",
+        "UbwcConverter.cpp",
         "VideoDecoder.cpp",
         "VideoEncoder.cpp",
     ],
@@ -35,8 +36,15 @@ cc_library {
         "display_intf_headers",
         "libcodec2_internal",
     ],
+    // UbwcConverter: the C2D blit API (libC2D2.so, loaded at run time) and
+    // the Venus buffer layouts.
+    include_dirs: [
+        "hardware/qcom-caf/sm8150/display/libcopybit",
+        "kernel/xiaomi/sm8150/techpack/video/include/uapi/vidc",
+    ],
     shared_libs: [
         "android.hardware.graphics.common@1.0",
+        "libdl",
         "libc2plugin_store",
         "libchrome",
         "libcodec2_soft_common",

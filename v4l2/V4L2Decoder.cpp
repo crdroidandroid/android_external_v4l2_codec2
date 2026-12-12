@@ -495,7 +495,12 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     const bool ubwc = clientBuffers && mCompressedOutputCb && mCompressedOutputCb.Run(tenBit);
     pixfmt = ubwc ? toUbwcPixFmt(pixfmt) : toLinearPixFmt(pixfmt);
     if (!setupOutputFormat(codedSize, pixfmt)) {
-        return false;
+        // Some streams decode only into UBWC (interlaced H.264, MPEG-2); the
+        // component then copies each frame to a linear one for the client.
+        if (ubwc || !clientBuffers || !setupOutputFormat(codedSize, toUbwcPixFmt(pixfmt))) {
+            return false;
+        }
+        ALOGI("Linear output unsupported for this stream, decoding to UBWC");
     }
 
     const std::optional<struct v4l2_format> adjustedFormat = getFormatInfo();

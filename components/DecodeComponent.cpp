@@ -355,6 +355,19 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
     }
 
     mOutputBlockPool = blockPool;
+    // The client gets UBWC frames only if it could have asked for them.
+    const bool ubwc =
+            pixelFormat == HalPixelFormat::NV12_UBWC || pixelFormat == HalPixelFormat::TP10_UBWC;
+    mUbwcTenBit = pixelFormat == HalPixelFormat::TP10_UBWC;
+    mConvertUbwc = ubwc && !canUseCompressedOutput(mUbwcTenBit);
+    if (mConvertUbwc) {
+        ALOGI("UBWC-only stream for a client that reads frames: copying them to linear");
+        if (!mUbwcConverter) mUbwcConverter = UbwcConverter::Create();
+        if (!mUbwcConverter) {
+            reportError(C2_OMITTED);
+            return nullptr;
+        }
+    }
     return VideoFramePool::Create(std::move(blockPool), numBuffers, size, pixelFormat, mIsSecure,
                                   mDecoderTaskRunner);
 }
@@ -962,6 +975,24 @@ std::optional<C2ConstGraphicBlock> DecodeComponent::convertTo8Bit(
     return dst->share(C2Rect(crop.width, crop.height), C2Fence());
 }
 
+std::optional<C2ConstGraphicBlock> DecodeComponent::convertFromUbwc(
+        const C2ConstGraphicBlock& src, bool interlaced) {
+    if (!mOutputBlockPool || !mUbwcConverter) return std::nullopt;
+    std::shared_ptr<C2GraphicBlock> dst;
+    c2_status_t err = mOutputBlockPool->fetchGraphicBlock(
+            src.width(), src.height(), HAL_PIXEL_FORMAT_YCBCR_420_888,
+            C2MemoryUsage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE), &dst);
+    if (err != C2_OK || !dst) {
+        ALOGE("No linear block for a UBWC frame (%d)", err);
+        return std::nullopt;
+    }
+    if (!mUbwcConverter->convert(src, mUbwcTenBit, interlaced, *dst)) {
+        ALOGE("Failed to copy a UBWC frame to linear");
+        return std::nullopt;
+    }
+    return dst->share(src.crop(), C2Fence());
+}
+
 void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     ALOGV("%s(bitstreamId=%d)", __func__, frame->getBitstreamId());
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
@@ -1015,6 +1046,14 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
         mIntfImpl->setInterlaced(interlaced);
     }
     mSawInterlaced |= interlaced;
+    if (mConvertUbwc) {
+        std::optional<C2ConstGraphicBlock> linear = convertFromUbwc(constBlock, interlaced);
+        if (!linear) {
+            reportError(C2_CORRUPTED);
+            return;
+        }
+        constBlock = std::move(*linear);
+    }
     if (mSawInterlaced) setGrallocInterlaced(constBlock, interlaced);
     if (mIntfImpl->getPixelFormat() == HAL_PIXEL_FORMAT_YCBCR_420_888) {
         std::optional<C2ConstGraphicBlock> converted = convertTo8Bit(constBlock);

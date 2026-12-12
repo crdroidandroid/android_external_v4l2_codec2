@@ -22,6 +22,7 @@
 
 #include <v4l2_codec2/components/DecodeInterface.h>
 #include <v4l2_codec2/components/VideoDecoder.h>
+#include <v4l2_codec2/components/UbwcConverter.h>
 #include <v4l2_codec2/components/VideoFramePool.h>
 
 namespace android {
@@ -100,6 +101,9 @@ protected:
 
     // Finish callbacks of each method.
     std::optional<C2ConstGraphicBlock> convertTo8Bit(const C2ConstGraphicBlock& src);
+    // Copies a UBWC frame to a linear block for a client that reads frames.
+    std::optional<C2ConstGraphicBlock> convertFromUbwc(const C2ConstGraphicBlock& src,
+                                                       bool interlaced);
     void onOutputFrameReady(std::unique_ptr<VideoFrame> frame);
     void onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status);
     void onDrainDone(VideoDecoder::DecodeStatus status);
@@ -152,6 +156,11 @@ protected:
     bool mLastInterlaced = false;
     // The last 10-bit layout decision, logged when it changes.
     std::optional<bool> mLastUbwc10Bit;
+    // The decoder outputs UBWC frames the client cannot take (the stream has
+    // no linear output): each is copied to a linear block.
+    bool mConvertUbwc = false;
+    bool mUbwcTenBit = false;
+    std::unique_ptr<UbwcConverter> mUbwcConverter;
     // The component state.
     std::atomic<ComponentState> mComponentState{ComponentState::STOPPED};
     // Whether we are currently draining the component. This is set when the component is processing
