@@ -942,9 +942,19 @@ void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, boo
 
 void EncodeComponent::reportDoneWork() {
     // In order. With B frames, outputs come in decode order: a finished frame does not wait for
-    // the frames before it, but nothing overtakes an EOS.
+    // the frames before it, but nothing overtakes an EOS, and an EOS overtakes nothing: it goes
+    // out only after every frame before it.
     auto it = mWorkQueue.begin();
     while (it != mWorkQueue.end()) {
+        const bool eos = (*it)->input.flags & C2FrameData::FLAG_END_OF_STREAM;
+        if (eos && it != mWorkQueue.begin() && isWorkDone(**it)) {
+            const C2Work& first = *mWorkQueue.front();
+            ALOGW("EOS waits for frame %" PRIu64 " (input %s, output %s)",
+                  first.input.ordinal.frameIndex.peeku(),
+                  !first.input.buffers.empty() && first.input.buffers.front() ? "held" : "back",
+                  first.worklets.front()->output.buffers.empty() ? "none" : "ready");
+            break;
+        }
         if (isWorkDone(**it)) {
             std::unique_ptr<C2Work> work = std::move(*it);
             it = mWorkQueue.erase(it);
@@ -952,7 +962,7 @@ void EncodeComponent::reportDoneWork() {
             reportWork(std::move(work));
             continue;
         }
-        if (!mReorder || ((*it)->input.flags & C2FrameData::FLAG_END_OF_STREAM)) break;
+        if (!mReorder || eos) break;
         ++it;
     }
 }
