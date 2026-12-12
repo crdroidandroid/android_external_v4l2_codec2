@@ -67,6 +67,28 @@ std::optional<Rect> parseH264PictureCrop(const C2ConstLinearBlock& input) {
 
 // Reads the colour description of an MPEG-2 sequence display extension
 // (ISO/IEC 13818-2 6.2.2.4). MPEG-2 has no full range flag: video is limited.
+// The picture_structure of an MPEG-2 access unit holding a single picture:
+// 1 top field, 2 bottom field, 3 frame; 0 when it holds no picture or more.
+int mpeg2PictureStructure(const C2ConstLinearBlock& input) {
+    C2ReadView view = input.map().get();
+    if (view.error() != C2_OK) return 0;
+    const uint8_t* p = view.data();
+    const size_t size = view.capacity();
+    int pictures = 0;
+    int structure = 0;
+    for (size_t i = 0; i + 7 <= size; i++) {
+        if (p[i] != 0 || p[i + 1] != 0 || p[i + 2] != 1) continue;
+        if (p[i + 3] == 0x00) {
+            if (++pictures > 1) return 0;
+        } else if (p[i + 3] == 0xB5 && (p[i + 4] >> 4) == 8 && pictures == 1) {
+            // picture_coding_extension: picture_structure ends its third byte.
+            structure = p[i + 6] & 3;
+        }
+        i += 2;
+    }
+    return pictures == 1 ? structure : 0;
+}
+
 bool parseMpeg2ColorAspects(const C2ConstLinearBlock& input,
                             C2StreamColorAspectsInfo::input* codedAspects) {
     C2ReadView view = input.map().get();
@@ -548,6 +570,8 @@ void DecodeComponent::stopTask() {
     mSeiHdr10Plus.clear();
     mLastCodedAspects.reset();
     mUbwcBlockPool.reset();
+    mPendingField.reset();
+    mLinearPool.reset();
 
     releaseTask();
 }
@@ -728,6 +752,7 @@ void DecodeComponent::pumpPendingWorks() {
         }
 
         if (isEOSWork) {
+            flushPendingField();
             mDecoder->drain(::base::BindOnce(&DecodeComponent::onDrainDone, mWeakThis));
             mIsDraining = true;
         }
@@ -810,11 +835,84 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
         parseHdrSei(linearBlock, work->input.ordinal.frameIndex.peeku());
     }
 
+    // Venus takes a frame per input buffer: an MPEG-2 stream that comes one
+    // field picture per access unit (as MPEG-TS extracts it) is decoded with
+    // each field pair in one buffer, under the first field's work.
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::MPEG2) {
+        const int structure = mpeg2PictureStructure(linearBlock);
+        if (mPendingField) {
+            if ((structure == 1 || structure == 2) && structure != mPendingField->structure) {
+                decodeFieldPair(bitstreamId, linearBlock);
+                return;
+            }
+            flushPendingField();
+        }
+        if (structure == 1 || structure == 2) {
+            updateFrameRate(work->input.ordinal.timestamp.peeku());
+            mPendingField = PendingField{bitstreamId, linearBlock, structure};
+            return;
+        }
+    }
+
     updateFrameRate(work->input.ordinal.timestamp.peeku());
     // Clients change priority and operating rate with setParameters(), which
     // configures the interface directly: pick up the changes per frame.
     mDecoder->setControls(mIntfImpl->getDecoderControls());
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+void DecodeComponent::flushPendingField() {
+    if (!mPendingField) return;
+    const PendingField field = std::move(*mPendingField);
+    mPendingField.reset();
+    mDecoder->setControls(mIntfImpl->getDecoderControls());
+    processWorkBuffer(field.bitstreamId, field.block);
+}
+
+void DecodeComponent::decodeFieldPair(const int32_t bitstreamId,
+                                      const C2ConstLinearBlock& second) {
+    const PendingField first = std::move(*mPendingField);
+    mPendingField.reset();
+    if (!mLinearPool && GetCodec2BlockPool(C2BlockPool::BASIC_LINEAR, weak_from_this().lock(),
+                                           &mLinearPool) != C2_OK) {
+        mLinearPool.reset();
+    }
+    std::shared_ptr<C2LinearBlock> pair;
+    const size_t size = first.block.size() + second.size();
+    if (mLinearPool) {
+        mLinearPool->fetchLinearBlock(
+                size, C2MemoryUsage(C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE), &pair);
+    }
+    bool joined = false;
+    if (pair) {
+        C2ReadView a = first.block.map().get();
+        C2ReadView b = second.map().get();
+        C2WriteView dst = pair->map().get();
+        if (a.error() == C2_OK && b.error() == C2_OK && dst.error() == C2_OK) {
+            memcpy(dst.data(), a.data(), first.block.size());
+            memcpy(dst.data() + first.block.size(), b.data(), second.size());
+            joined = true;
+        }
+    }
+    if (!joined) {
+        ALOGW("Cannot join a field pair: decoding the fields one by one");
+        mDecoder->setControls(mIntfImpl->getDecoderControls());
+        processWorkBuffer(first.bitstreamId, first.block);
+        processWorkBuffer(bitstreamId, second);
+        return;
+    }
+    ALOGV("Field pair %d+%d: %zu bytes", first.bitstreamId, bitstreamId, size);
+    mDecoder->setControls(mIntfImpl->getDecoderControls());
+    processWorkBuffer(first.bitstreamId, pair->share(0, size, C2Fence()));
+
+    // The second field's work is done: its picture comes out with the first.
+    auto it = mWorksAtDecoder.find(bitstreamId);
+    if (it == mWorksAtDecoder.end()) return;
+    C2Work* secondWork = it->second.get();
+    secondWork->input.buffers.front().reset();
+    secondWork->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(
+            secondWork->worklets.front()->output.flags | C2FrameData::FLAG_DROP_FRAME);
+    reportWorkIfFinished(bitstreamId);
 }
 
 void DecodeComponent::updateStreamColorAspects(const C2ConstLinearBlock& input,
@@ -1353,6 +1451,7 @@ void DecodeComponent::flushTask() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
+    mPendingField.reset();
     mDecoder->flush();
     reportAbandonedWorks();
 

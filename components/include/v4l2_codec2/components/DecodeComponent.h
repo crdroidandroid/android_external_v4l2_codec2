@@ -79,6 +79,9 @@ protected:
     // client, on |buffer| and in the work's output config.
     void attachHdrDynamicInfo(C2Work* work, C2Buffer* buffer);
     void processWork(const int32_t bitstreamId, const C2Work* work);
+    // MPEG-2 field pictures: see processWork().
+    void flushPendingField();
+    void decodeFieldPair(const int32_t bitstreamId, const C2ConstLinearBlock& second);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
     // Measures the input frame rate from work timestamps and passes changes to |mDecoder|.
     void updateFrameRate(uint64_t timestampUs);
@@ -166,6 +169,15 @@ protected:
     std::shared_ptr<UbwcConverter> mUbwcConverter;
     // The decoder's buffers when they are copied to linear for the client.
     std::shared_ptr<C2BlockPool> mUbwcBlockPool;
+    // The first field of an MPEG-2 field pair, held until the second comes.
+    struct PendingField {
+        int32_t bitstreamId;
+        C2ConstLinearBlock block;
+        int structure;
+    };
+    std::optional<PendingField> mPendingField;
+    // Joined field pairs.
+    std::shared_ptr<C2BlockPool> mLinearPool;
     // Whether frames went to an RGB Surface (no copy) yet; logged once.
     bool mRgbTargetSeen = false;
     // The component state.
