@@ -488,15 +488,11 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
     uint32_t pixfmt = format->fmt.pix_mp.pixelformat;
     // The initial output (before the first resolution change) has no client
-    // buffers and stays linear. After that, 8-bit frames for a Surface go
-    // UBWC. 10-bit ones stay P010: GLES cannot sample TP10 UBWC buffers
-    // (SurfaceTexture fails in updateTexImage), and apps render video
-    // through it.
-    static const bool kUbwc10Bit =
-            property_get_bool("ro.vendor.v4l2_codec2.decoder.ubwc_10bit", false);
+    // buffers and stays linear. After that, frames for a Surface go UBWC when
+    // the component allows it; for 10-bit frames that depends on the Surface's
+    // consumer.
     const bool tenBit = toLinearPixFmt(pixfmt) == V4L2_PIX_FMT_P010;
-    const bool ubwc = clientBuffers && (!tenBit || kUbwc10Bit) && mCompressedOutputCb &&
-                      mCompressedOutputCb.Run();
+    const bool ubwc = clientBuffers && mCompressedOutputCb && mCompressedOutputCb.Run(tenBit);
     pixfmt = ubwc ? toUbwcPixFmt(pixfmt) : toLinearPixFmt(pixfmt);
     if (!setupOutputFormat(codedSize, pixfmt)) {
         return false;

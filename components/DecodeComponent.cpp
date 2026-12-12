@@ -9,6 +9,7 @@
 #include <v4l2_codec2/components/DecodeComponent.h>
 
 #include <algorithm>
+#include <android/hardware/graphics/common/1.0/types.h>
 #include <inttypes.h>
 #include <linux/videodev2.h>
 #include <stdint.h>
@@ -43,6 +44,8 @@
 
 namespace android {
 namespace {
+
+using android::hardware::graphics::common::V1_0::BufferUsage;
 
 // Mask against 30 bits to avoid (undefined) wraparound on signed integer.
 int32_t frameIndexToBitstreamId(c2_cntr64_t frameIndex) {
@@ -356,7 +359,7 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
                                   mDecoderTaskRunner);
 }
 
-bool DecodeComponent::canUseCompressedOutput() {
+bool DecodeComponent::canUseCompressedOutput(bool tenBit) {
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
     static const bool kEnabled =
             property_get_bool("ro.vendor.v4l2_codec2.decoder.ubwc", true);
@@ -377,7 +380,61 @@ bool DecodeComponent::canUseCompressedOutput() {
     const bool toSurface = allocator == C2PlatformAllocatorStore::BUFFERQUEUE ||
                            allocator == C2PlatformAllocatorStore::IGBA;
     ALOGV("%s(): allocator %u -> %d", __func__, allocator, toSurface);
-    return toSurface;
+    if (!toSurface || !tenBit) return toSurface;
+
+    // GLES cannot sample TP10 UBWC (SurfaceTexture fails in updateTexImage),
+    // so 10-bit frames go UBWC only when the display composes the Surface,
+    // and stay P010 for a Surface the GPU alone consumes.
+    // ro.vendor.v4l2_codec2.decoder.ubwc_10bit forces UBWC.
+    static const bool kForceUbwc10Bit =
+            property_get_bool("ro.vendor.v4l2_codec2.decoder.ubwc_10bit", false);
+    bool ubwc = kForceUbwc10Bit;
+    if (!ubwc) {
+        // Keep the last decision if no buffer can be dequeued now (the
+        // previous frames may still hold them all).
+        ubwc = surfaceIsComposed(*blockPool).value_or(mLastUbwc10Bit.value_or(false));
+    }
+    if (mLastUbwc10Bit != ubwc) {
+        ALOGI("10-bit output for a Surface: %s%s", ubwc ? "TP10 UBWC" : "P010",
+              kForceUbwc10Bit ? " (forced)" : "");
+        mLastUbwc10Bit = ubwc;
+    }
+    return ubwc;
+}
+
+std::optional<bool> DecodeComponent::surfaceIsComposed(C2BlockPool& blockPool) {
+    // The Surface does not report its consumer usage to the component (the
+    // client adds composer and texture bits to what it passes in
+    // C2StreamUsageTuning::output), but the producer merges it into the usage
+    // of every buffer it allocates. SurfaceFlinger's consumer (SurfaceView,
+    // BLASTBufferQueue) asks for COMPOSER_OVERLAY | GPU_TEXTURE, a
+    // SurfaceTexture (GLConsumer) for GPU_TEXTURE alone. Dequeue a small
+    // buffer to read it; it goes back to the Surface when released.
+    uint64_t usage = static_cast<uint64_t>(BufferUsage::VIDEO_DECODER);
+    if (mIsSecure) usage |= C2MemoryUsage::READ_PROTECTED;
+    std::shared_ptr<C2GraphicBlock> block;
+    const c2_status_t status = blockPool.fetchGraphicBlock(
+            64, 64, HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, C2MemoryUsage(usage), &block);
+    if (status != C2_OK || !block) {
+        ALOGW("%s(): cannot dequeue a buffer (%d)", __func__, status);
+        return std::nullopt;
+    }
+    native_handle_t* handle = UnwrapNativeCodec2GrallocHandle(block->handle());
+    if (handle == nullptr) return std::nullopt;
+    std::optional<bool> composed;
+    if (private_handle_t::validate(handle) == 0) {
+        const uint64_t bufferUsage = reinterpret_cast<const private_handle_t*>(handle)->usage;
+        const bool composer =
+                (bufferUsage & static_cast<uint64_t>(BufferUsage::COMPOSER_OVERLAY)) != 0;
+        const bool texture = (bufferUsage & static_cast<uint64_t>(BufferUsage::GPU_TEXTURE)) != 0;
+        ALOGI("Surface buffer usage %#" PRIx64 " (composer %d, gpu texture %d)", bufferUsage,
+              composer, texture);
+        composed = composer;
+    } else {
+        ALOGW("%s(): not a gralloc buffer", __func__);
+    }
+    native_handle_delete(handle);
+    return composed;
 }
 
 c2_status_t DecodeComponent::stop() {
@@ -413,6 +470,7 @@ void DecodeComponent::stopTask() {
     mPendingHdrStatic.clear();
     mSawInterlaced = false;
     mLastInterlaced = false;
+    mLastUbwc10Bit.reset();
     mLastHdrStatic.reset();
     mCurrentHdrStatic.reset();
     mSeiHdr10Plus.clear();

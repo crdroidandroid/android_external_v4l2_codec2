@@ -86,8 +86,15 @@ protected:
                                                       size_t numBuffers);
     // Whether decoded frames may be in a compressed (UBWC) layout: they go to a
     // Surface (the client chose no CPU-readable color format) and
-    // ro.vendor.v4l2_codec2.decoder.ubwc is not false.
-    bool canUseCompressedOutput();
+    // ro.vendor.v4l2_codec2.decoder.ubwc is not false. 10-bit frames
+    // (|tenBit|) also need a Surface that the display composes, see
+    // surfaceIsComposed().
+    bool canUseCompressedOutput(bool tenBit);
+    // Whether the Surface behind |blockPool| is composed by the display
+    // (SurfaceView, SurfaceControl) rather than only sampled by the GPU
+    // (SurfaceTexture), read from the usage of a buffer dequeued from it;
+    // nullopt when no buffer can be read.
+    std::optional<bool> surfaceIsComposed(C2BlockPool& blockPool);
     // Detect and report works with no-show frame, only used at VP8 and VP9.
     void detectNoShowFrameWorksAndReportIfFinished(const C2WorkOrdinalStruct& currOrdinal);
 
@@ -143,6 +150,8 @@ protected:
     // interlace flag, as buffers are reused.
     bool mSawInterlaced = false;
     bool mLastInterlaced = false;
+    // The last 10-bit layout decision, logged when it changes.
+    std::optional<bool> mLastUbwc10Bit;
     // The component state.
     std::atomic<ComponentState> mComponentState{ComponentState::STOPPED};
     // Whether we are currently draining the component. This is set when the component is processing
