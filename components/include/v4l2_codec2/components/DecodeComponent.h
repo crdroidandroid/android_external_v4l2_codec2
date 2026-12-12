@@ -70,6 +70,8 @@ protected:
     void pumpPendingWorks();
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
+    // VP9 and MPEG-2: colour aspects coded in the bitstream, from this frame on.
+    void updateStreamColorAspects(const C2ConstLinearBlock& input, uint64_t frameIndex);
     // Looks for HDR SEI in a non-secure HEVC buffer and schedules the static
     // info it carries for the output of |frameIndex| on.
     void parseHdrSei(const C2ConstLinearBlock& input, uint64_t frameIndex);
@@ -199,7 +201,7 @@ protected:
     // HDR10+ metadata from the SEI of each frame (HEVC), by frame index.
     std::map<uint64_t, std::vector<uint8_t>> mSeiHdr10Plus;
     // The VP9 color config last read from a key frame.
-    std::optional<C2StreamColorAspectsInfo::input> mLastVp9Aspects;
+    std::optional<C2StreamColorAspectsInfo::input> mLastCodedAspects;
 
     // H.264 picture rectangles from the SPS of each codec config work, keyed by
     // the frame index they start at. The driver may report a new crop a frame

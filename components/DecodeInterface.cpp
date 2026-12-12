@@ -686,7 +686,8 @@ DecodeInterface::DecodeInterface(const std::string& name,
                                          mDefaultColorAspects, mCodedColorAspects)
                              .build());
     }
-    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC) {
+    if (((mVideoCodec == VideoCodec::H264 || mVideoCodec == VideoCodec::MPEG2) && !secureMode) ||
+        mVideoCodec == VideoCodec::HEVC) {
         addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
                              .withDefault(new C2StreamColorAspectsInfo::output(
                                      0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,

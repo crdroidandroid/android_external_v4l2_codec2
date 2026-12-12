@@ -64,6 +64,42 @@ std::optional<Rect> parseH264PictureCrop(const C2ConstLinearBlock& input) {
     return Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height);
 }
 
+// Reads the colour description of an MPEG-2 sequence display extension
+// (ISO/IEC 13818-2 6.2.2.4). MPEG-2 has no full range flag: video is limited.
+bool parseMpeg2ColorAspects(const C2ConstLinearBlock& input,
+                            C2StreamColorAspectsInfo::input* codedAspects) {
+    C2ReadView view = input.map().get();
+    if (view.error() != C2_OK) return false;
+    const uint8_t* p = view.data();
+    const size_t size = view.capacity();
+    for (size_t i = 0; i + 8 <= size; i++) {
+        if (p[i] != 0 || p[i + 1] != 0 || p[i + 2] != 1) continue;
+        // A picture comes after the sequence header and its extensions.
+        if (p[i + 3] == 0x00) return false;
+        // extension_start_code, sequence_display_extension_id (2)
+        if (p[i + 3] != 0xB5 || (p[i + 4] >> 4) != 2) continue;
+        if (!(p[i + 4] & 1)) return false;  // colour_description
+        ColorAspects colorAspects;
+        ColorUtils::convertIsoColorAspectsToCodecAspects(p[i + 5], p[i + 6], p[i + 7],
+                                                         /*fullRange=*/false, colorAspects);
+        if (!C2Mapper::map(colorAspects.mPrimaries, &codedAspects->primaries)) {
+            codedAspects->primaries = C2Color::PRIMARIES_UNSPECIFIED;
+        }
+        if (!C2Mapper::map(colorAspects.mRange, &codedAspects->range)) {
+            codedAspects->range = C2Color::RANGE_UNSPECIFIED;
+        }
+        if (!C2Mapper::map(colorAspects.mMatrixCoeffs, &codedAspects->matrix)) {
+            codedAspects->matrix = C2Color::MATRIX_UNSPECIFIED;
+        }
+        if (!C2Mapper::map(colorAspects.mTransfer, &codedAspects->transfer)) {
+            codedAspects->transfer = C2Color::TRANSFER_UNSPECIFIED;
+        }
+        ALOGV("MPEG-2 colour description: P %u T %u M %u", p[i + 5], p[i + 6], p[i + 7]);
+        return true;
+    }
+    return false;
+}
+
 // Reads the color config of a VP9 key frame's uncompressed header (VP9
 // bitstream spec 6.2): only the matrix (color_space) and the range are coded.
 bool parseVp9ColorAspects(const C2ConstLinearBlock& input,
@@ -496,7 +532,7 @@ void DecodeComponent::stopTask() {
     mLastHdrStatic.reset();
     mCurrentHdrStatic.reset();
     mSeiHdr10Plus.clear();
-    mLastVp9Aspects.reset();
+    mLastCodedAspects.reset();
 
     releaseTask();
 }
@@ -691,6 +727,9 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::MPEG2) {
+        updateStreamColorAspects(linearBlock, work->input.ordinal.frameIndex.peeku());
+    }
     if (mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
         // The VP9 decoder does not support and does not need the Codec Specific Data (CSD):
         // https://www.webmproject.org/docs/container/#vp9-codec-feature-metadata-codecprivate.
@@ -744,19 +783,11 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
         }
     }
 
-    // VP9 codes its color config in every key frame header.
-    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
-        C2StreamColorAspectsInfo::input codedAspects = {0u};
-        if (parseVp9ColorAspects(linearBlock, &codedAspects) &&
-            (!mLastVp9Aspects || mLastVp9Aspects->range != codedAspects.range ||
-             mLastVp9Aspects->matrix != codedAspects.matrix)) {
-            std::vector<std::unique_ptr<C2SettingResult>> failures;
-            if (mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures) == C2_OK) {
-                mLastVp9Aspects = codedAspects;
-                mPendingColorAspectsChange = true;
-                mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
-            }
-        }
+    // VP9 codes its color config in every key frame header, MPEG-2 in the
+    // sequence display extension that may follow any sequence header.
+    if (!mIsSecure && (mIntfImpl->getVideoCodec() == VideoCodec::VP9 ||
+                       mIntfImpl->getVideoCodec() == VideoCodec::MPEG2)) {
+        updateStreamColorAspects(linearBlock, work->input.ordinal.frameIndex.peeku());
     }
 
     // HEVC carries HDR static info (and HDR10+) in SEI ahead of the slices.
@@ -769,6 +800,28 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     // configures the interface directly: pick up the changes per frame.
     mDecoder->setControls(mIntfImpl->getDecoderControls());
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+void DecodeComponent::updateStreamColorAspects(const C2ConstLinearBlock& input,
+                                               uint64_t frameIndex) {
+    C2StreamColorAspectsInfo::input codedAspects = {0u};
+    const bool vp9 = mIntfImpl->getVideoCodec() == VideoCodec::VP9;
+    if (!(vp9 ? parseVp9ColorAspects(input, &codedAspects)
+              : parseMpeg2ColorAspects(input, &codedAspects))) {
+        return;
+    }
+    if (mLastCodedAspects && mLastCodedAspects->range == codedAspects.range &&
+        mLastCodedAspects->primaries == codedAspects.primaries &&
+        mLastCodedAspects->transfer == codedAspects.transfer &&
+        mLastCodedAspects->matrix == codedAspects.matrix) {
+        return;
+    }
+    std::vector<std::unique_ptr<C2SettingResult>> failures;
+    if (mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures) == C2_OK) {
+        mLastCodedAspects = codedAspects;
+        mPendingColorAspectsChange = true;
+        mPendingColorAspectsChangeFrameIndex = frameIndex;
+    }
 }
 
 void DecodeComponent::parseHdrSei(const C2ConstLinearBlock& input, uint64_t frameIndex) {
