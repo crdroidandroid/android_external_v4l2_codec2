@@ -166,6 +166,8 @@ protected:
     std::shared_ptr<UbwcConverter> mUbwcConverter;
     // The decoder's buffers when they are copied to linear for the client.
     std::shared_ptr<C2BlockPool> mUbwcBlockPool;
+    // Whether frames went to an RGB Surface (no copy) yet; logged once.
+    bool mRgbTargetSeen = false;
     // The component state.
     std::atomic<ComponentState> mComponentState{ComponentState::STOPPED};
     // Whether we are currently draining the component. This is set when the component is processing

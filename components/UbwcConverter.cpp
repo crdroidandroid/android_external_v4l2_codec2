@@ -260,6 +260,29 @@ bool layoutFromGralloc(const C2GraphicBlock& dst, uint32_t* format, size_t offse
 
 }  // namespace
 
+bool UbwcConverter::IsRgbTarget(const C2GraphicBlock& dst) {
+    native_handle_t* raw = UnwrapNativeCodec2GrallocHandle(dst.handle());
+    if (raw == nullptr) return false;
+    bool rgb = false;
+    if (private_handle_t::validate(raw) == 0) {
+        switch (reinterpret_cast<const private_handle_t*>(raw)->format) {
+        case HAL_PIXEL_FORMAT_RGBA_8888:
+        case HAL_PIXEL_FORMAT_RGBX_8888:
+        case HAL_PIXEL_FORMAT_RGB_888:
+        case HAL_PIXEL_FORMAT_RGB_565:
+        case HAL_PIXEL_FORMAT_BGRA_8888:
+        case HAL_PIXEL_FORMAT_RGBA_1010102:
+        case HAL_PIXEL_FORMAT_RGBA_FP16:
+            rgb = true;
+            break;
+        default:
+            break;
+        }
+    }
+    native_handle_delete(raw);
+    return rgb;
+}
+
 bool UbwcConverter::targetLayout(C2GraphicBlock& dst, uint32_t* format, size_t offset[3],
                                  int32_t stride[3], int* planes) {
     if (layoutFromMapping(dst, format, offset, stride, planes)) return true;

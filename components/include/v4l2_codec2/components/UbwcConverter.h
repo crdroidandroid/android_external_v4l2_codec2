@@ -32,6 +32,9 @@ public:
     bool convert(const C2ConstGraphicBlock& src, bool tenBit, bool interlaced, bool bob,
                  C2GraphicBlock& dst);
 
+    // Whether |dst| holds RGB pixels: no YUV frame can be copied into it.
+    static bool IsRgbTarget(const C2GraphicBlock& dst);
+
 private:
     struct Api;
     static std::unique_ptr<UbwcConverter> Create();

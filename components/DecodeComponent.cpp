@@ -1069,6 +1069,13 @@ std::optional<C2ConstGraphicBlock> DecodeComponent::convertFromUbwc(
         ALOGE("No linear block for a UBWC frame (%d)", err);
         return std::nullopt;
     }
+    // MediaCodec's placeholder for a detached output Surface takes RGBA
+    // buffers and shows nothing: hand the block on without a copy.
+    if (UbwcConverter::IsRgbTarget(*dst)) {
+        ALOGW_IF(!mRgbTargetSeen, "RGB output Surface: frames are not copied to it");
+        mRgbTargetSeen = true;
+        return dst->share(src.crop(), C2Fence());
+    }
     if (!mUbwcConverter->convert(src, mUbwcTenBit, interlaced, bob, *dst)) {
         ALOGE("Failed to copy a UBWC frame to linear");
         return std::nullopt;
