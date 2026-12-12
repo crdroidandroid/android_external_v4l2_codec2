@@ -36,6 +36,9 @@ private:
     struct Api;
     static std::unique_ptr<UbwcConverter> Create();
     static void WarmUp();
+    // Where the planes of a linear YUV target are, for C2D.
+    static bool targetLayout(C2GraphicBlock& dst, uint32_t* format, size_t offset[3],
+                             int32_t stride[3], int* planes);
     explicit UbwcConverter(std::unique_ptr<Api> api);
 
     const std::unique_ptr<Api> mApi;

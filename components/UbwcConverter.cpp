@@ -19,6 +19,9 @@
 #include <gr_priv_handle.h>
 #include <log/log.h>
 #include <system/graphics.h>
+#include <ui/GraphicBufferMapper.h>
+#include <aidl/android/hardware/graphics/common/PlaneLayoutComponentType.h>
+#include <inttypes.h>
 #include <media/msm_media_info.h>
 
 namespace android {
@@ -147,6 +150,127 @@ UbwcConverter::UbwcConverter(std::unique_ptr<Api> api) : mApi(std::move(api)) {}
 
 UbwcConverter::~UbwcConverter() = default;
 
+namespace {
+
+// Sorts three plane addresses into a C2D YUV format.
+bool yuvLayout(uintptr_t y, uintptr_t u, uintptr_t v, int32_t yStride, int32_t uvStride,
+               int32_t uvColInc, uint32_t* format, size_t offset[3], int32_t stride[3],
+               int* planes) {
+    if (u < y || v < y) {
+        ALOGE("Unsupported target plane order");
+        return false;
+    }
+    offset[0] = 0;
+    stride[0] = yStride;
+    if (uvColInc == 2 && v == u + 1) {
+        *format = C2D_COLOR_FORMAT_420_NV12;
+        offset[1] = u - y;
+        stride[1] = uvStride;
+        *planes = 2;
+    } else if (uvColInc == 2 && u == v + 1) {
+        *format = C2D_COLOR_FORMAT_420_NV21;
+        offset[1] = v - y;
+        stride[1] = uvStride;
+        *planes = 2;
+    } else if (uvColInc == 1) {
+        *format = C2D_COLOR_FORMAT_420_I420;
+        offset[1] = u - y;
+        offset[2] = v - y;
+        stride[1] = stride[2] = uvStride;
+        *planes = 3;
+    } else {
+        ALOGE("Unsupported target chroma layout");
+        return false;
+    }
+    return true;
+}
+
+bool layoutFromMapping(C2GraphicBlock& dst, uint32_t* format, size_t offset[3],
+                       int32_t stride[3], int* planes) {
+    C2GraphicView view = dst.map().get();
+    if (view.error() != C2_OK) {
+        ALOGW("Cannot map the target (%d)", view.error());
+        return false;
+    }
+    const C2PlanarLayout& layout = view.layout();
+    if (layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes < 3 ||
+        layout.planes[C2PlanarLayout::PLANE_Y].allocatedDepth != 8) {
+        ALOGE("The target is not 8-bit YUV");
+        return false;
+    }
+    const C2PlaneInfo& yInfo = layout.planes[C2PlanarLayout::PLANE_Y];
+    const C2PlaneInfo& uInfo = layout.planes[C2PlanarLayout::PLANE_U];
+    const C2PlaneInfo& vInfo = layout.planes[C2PlanarLayout::PLANE_V];
+    if (yInfo.colInc != 1 || uInfo.colInc != vInfo.colInc || uInfo.rowInc != vInfo.rowInc) {
+        ALOGE("Unsupported target layout");
+        return false;
+    }
+    return yuvLayout(reinterpret_cast<uintptr_t>(view.data()[C2PlanarLayout::PLANE_Y]),
+                     reinterpret_cast<uintptr_t>(view.data()[C2PlanarLayout::PLANE_U]),
+                     reinterpret_cast<uintptr_t>(view.data()[C2PlanarLayout::PLANE_V]),
+                     yInfo.rowInc, uInfo.rowInc, uInfo.colInc, format, offset, stride, planes);
+}
+
+bool layoutFromGralloc(const C2GraphicBlock& dst, uint32_t* format, size_t offset[3],
+                       int32_t stride[3], int* planes) {
+    using aidl::android::hardware::graphics::common::PlaneLayoutComponentType;
+    native_handle_t* raw = UnwrapNativeCodec2GrallocHandle(dst.handle());
+    if (raw == nullptr) return false;
+    if (private_handle_t::validate(raw) == 0) {
+        const auto* priv = reinterpret_cast<const private_handle_t*>(raw);
+        ALOGW("Target %dx%d (%dx%d) format 0x%x flags 0x%x usage 0x%" PRIx64 " size %u",
+              priv->unaligned_width, priv->unaligned_height, priv->width, priv->height,
+              priv->format, priv->flags, priv->usage, priv->size);
+    }
+    android::GraphicBufferMapper& mapper = android::GraphicBufferMapper::get();
+    buffer_handle_t imported = nullptr;
+    bool ok = false;
+    if (mapper.importBufferNoValidate(raw, &imported) == android::OK) {
+        std::vector<android::ui::PlaneLayout> layouts;
+        if (mapper.getPlaneLayouts(imported, &layouts) == android::OK) {
+            // Byte offsets of Y, Cb and Cr, with the strides that go with them.
+            int64_t at[3] = {-1, -1, -1};
+            int64_t rowInc[3] = {0, 0, 0};
+            int64_t colInc[3] = {0, 0, 0};
+            for (const auto& plane : layouts) {
+                for (const auto& c : plane.components) {
+                    int i = -1;
+                    if (c.type.value == static_cast<int64_t>(PlaneLayoutComponentType::Y)) i = 0;
+                    if (c.type.value == static_cast<int64_t>(PlaneLayoutComponentType::CB)) i = 1;
+                    if (c.type.value == static_cast<int64_t>(PlaneLayoutComponentType::CR)) i = 2;
+                    if (i < 0 || c.offsetInBits % 8 || plane.sampleIncrementInBits % 8) continue;
+                    at[i] = plane.offsetInBytes + c.offsetInBits / 8;
+                    rowInc[i] = plane.strideInBytes;
+                    colInc[i] = plane.sampleIncrementInBits / 8;
+                }
+            }
+            if (at[0] >= 0 && at[1] >= 0 && at[2] >= 0 && colInc[0] == 1 &&
+                colInc[1] == colInc[2] && rowInc[1] == rowInc[2]) {
+                ok = yuvLayout(at[0], at[1], at[2], rowInc[0], rowInc[1], colInc[1], format,
+                               offset, stride, planes);
+            } else {
+                ALOGE("The target has no 8-bit YUV plane layout");
+            }
+        }
+        mapper.freeBuffer(imported);
+    }
+    native_handle_delete(raw);
+    return ok;
+}
+
+}  // namespace
+
+bool UbwcConverter::targetLayout(C2GraphicBlock& dst, uint32_t* format, size_t offset[3],
+                                 int32_t stride[3], int* planes) {
+    if (layoutFromMapping(dst, format, offset, stride, planes)) return true;
+    if (!layoutFromGralloc(dst, format, offset, stride, planes)) {
+        ALOGE("Cannot find the target's layout");
+        return false;
+    }
+    ALOGI("Target layout from gralloc: format 0x%x, chroma at %zu", *format, offset[1]);
+    return true;
+}
+
 bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool interlaced,
                             bool bob, C2GraphicBlock& dst) {
     // libC2D2 has one GPU queue for the process.
@@ -165,60 +289,13 @@ bool UbwcConverter::convert(const C2ConstGraphicBlock& src, bool tenBit, bool in
         return false;
     }
 
-    // The target's layout, from its CPU mapping.
+    // The target's layout, from its CPU mapping or, for a buffer that cannot
+    // be locked for the CPU, from its gralloc plane layouts.
     uint32_t yuvFormat;
     size_t offset[3];
     int32_t stride[3];
     int planes;
-    {
-        C2GraphicView view = dst.map().get();
-        if (view.error() != C2_OK) {
-            ALOGE("Cannot map the target (%d)", view.error());
-            return false;
-        }
-        const C2PlanarLayout& layout = view.layout();
-        if (layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes < 3 ||
-            layout.planes[C2PlanarLayout::PLANE_Y].allocatedDepth != 8) {
-            ALOGE("The target is not 8-bit YUV");
-            return false;
-        }
-        const uint8_t* y = view.data()[C2PlanarLayout::PLANE_Y];
-        const uint8_t* u = view.data()[C2PlanarLayout::PLANE_U];
-        const uint8_t* v = view.data()[C2PlanarLayout::PLANE_V];
-        const C2PlaneInfo& yInfo = layout.planes[C2PlanarLayout::PLANE_Y];
-        const C2PlaneInfo& uInfo = layout.planes[C2PlanarLayout::PLANE_U];
-        const C2PlaneInfo& vInfo = layout.planes[C2PlanarLayout::PLANE_V];
-        if (yInfo.colInc != 1 || uInfo.colInc != vInfo.colInc || uInfo.rowInc != vInfo.rowInc) {
-            ALOGE("Unsupported target layout");
-            return false;
-        }
-        offset[0] = 0;
-        stride[0] = yInfo.rowInc;
-        if (uInfo.colInc == 2 && v == u + 1) {
-            yuvFormat = C2D_COLOR_FORMAT_420_NV12;
-            offset[1] = u - y;
-            stride[1] = uInfo.rowInc;
-            planes = 2;
-        } else if (uInfo.colInc == 2 && u == v + 1) {
-            yuvFormat = C2D_COLOR_FORMAT_420_NV21;
-            offset[1] = v - y;
-            stride[1] = vInfo.rowInc;
-            planes = 2;
-        } else if (uInfo.colInc == 1) {
-            yuvFormat = C2D_COLOR_FORMAT_420_I420;
-            offset[1] = u - y;
-            offset[2] = v - y;
-            stride[1] = stride[2] = uInfo.rowInc;
-            planes = 3;
-        } else {
-            ALOGE("Unsupported target chroma layout");
-            return false;
-        }
-        if (u < y || v < y) {
-            ALOGE("Unsupported target plane order");
-            return false;
-        }
-    }
+    if (!targetLayout(dst, &yuvFormat, offset, stride, &planes)) return false;
 
     MappedBuffer srcBuf(src.handle(), PROT_READ);
     MappedBuffer dstBuf(dst.handle(), PROT_READ | PROT_WRITE);
