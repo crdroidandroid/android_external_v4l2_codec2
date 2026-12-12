@@ -409,9 +409,17 @@ bool V4L2Decoder::setupInitialOutput() {
     // CAPTURE buffer and fails the session), so this one has to be protected too.
     uint32_t eosUsage = GraphicBuffer::USAGE_HW_VIDEO_ENCODER;
     if (mIsSecure) eosUsage |= GraphicBuffer::USAGE_PROTECTED;
+    // Sized like the output format: a UBWC buffer is larger than a linear one.
+    const std::optional<struct v4l2_format> outFormat = getFormatInfo();
+    HalPixelFormat eosFormat = HalPixelFormat::YCBCR_420_888;
+    if (outFormat && outFormat->fmt.pix_mp.pixelformat == kV4L2PixFmtNV12Ubwc) {
+        eosFormat = HalPixelFormat::NV12_UBWC;
+    } else if (outFormat && outFormat->fmt.pix_mp.pixelformat == kV4L2PixFmtTP10Ubwc) {
+        eosFormat = HalPixelFormat::TP10_UBWC;
+    }
     mInitialEosBuffer =
             new GraphicBuffer(mCodedSize.getWidth(), mCodedSize.getHeight(),
-                              static_cast<PixelFormat>(HalPixelFormat::YCBCR_420_888), eosUsage,
+                              static_cast<PixelFormat>(eosFormat), eosUsage,
                               "V4L2DecodeComponent");
 
     if (mInitialEosBuffer->initCheck() != NO_ERROR) {
@@ -463,6 +471,12 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
             return true;
         }
     }
+    // A stream the driver decodes only into UBWC (MPEG-2) lists no linear
+    // format.
+    if (mOutputQueue->setFormat(kV4L2PixFmtNV12Ubwc, ui::Size(128, 128), 0) != std::nullopt) {
+        ALOGI("Initial output in UBWC");
+        return true;
+    }
 
     ALOGE("Failed to find supported pixel format");
     return false;
@@ -497,7 +511,7 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     if (!setupOutputFormat(codedSize, pixfmt)) {
         // Some streams decode only into UBWC (interlaced H.264, MPEG-2); the
         // component then copies each frame to a linear one for the client.
-        if (ubwc || !clientBuffers || !setupOutputFormat(codedSize, toUbwcPixFmt(pixfmt))) {
+        if (ubwc || !setupOutputFormat(codedSize, toUbwcPixFmt(pixfmt))) {
             return false;
         }
         ALOGI("Linear output unsupported for this stream, decoding to UBWC");
