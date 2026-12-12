@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <base/callback.h>
 #include <base/memory/weak_ptr.h>
@@ -163,6 +164,11 @@ private:
     size_t mInputBufferSize = 0;
     std::shared_ptr<C2BlockPool> mInputCopyPool;
     std::shared_ptr<C2LinearBlock> mInputCopyBlocks[kNumInputBuffers];
+    // Bytes of each copy block written by its last use, so that a shorter
+    // input clears what a longer one left behind.
+    size_t mInputCopyUsed[kNumInputBuffers] = {};
+    // MPEG-2 sequence/GOP headers that ended the last input, to start the next.
+    std::vector<uint8_t> mMpeg2Headers;
 
     size_t mMinNumOutputBuffers = 0;
     GetPoolCB mGetPoolCb;

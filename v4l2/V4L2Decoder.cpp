@@ -230,6 +230,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     mErrorCb = std::move(errorCb);
     mCodec = codec;
     mIsSecure = isSecure;
+    mMpeg2Headers.clear();
 
     if (mState == State::Error) {
         ALOGE("Ignore due to error state.");
@@ -751,9 +752,41 @@ void V4L2Decoder::pumpDecodeRequest() {
     }
 }
 
+namespace {
+
+// MPEG-TS extraction splits MPEG-2 access units at picture start codes, so the
+// sequence and GOP headers of the next GOP end the access unit before it.
+// Venus takes a header at the end of a buffer for the start of a picture and
+// reads on past the end of the buffer looking for it (SMMU fault, SYS_ERROR).
+// Returns where such trailing headers start, or |size| when there are none.
+size_t mpeg2TrailingHeaders(const uint8_t* p, size_t size) {
+    bool sawPicture = false;
+    size_t split = size;
+    for (size_t i = 0; i + 3 < size; i++) {
+        if (p[i] != 0 || p[i + 1] != 0 || p[i + 2] != 1) continue;
+        const uint8_t code = p[i + 3];
+        if (code <= 0xAF) {
+            // Picture or slice: any header seen so far belongs to it.
+            sawPicture = true;
+            split = size;
+        } else if ((code == 0xB3 || code == 0xB8) && sawPicture && split == size) {
+            split = i;
+        }
+        i += 2;
+    }
+    return split;
+}
+
+}  // namespace
+
 bool V4L2Decoder::needsInputCopy(const ConstBitstreamBuffer& buffer) const {
     // Secure input lives in memory the CPU cannot read.
     if (mIsSecure || mInputBufferSize == 0) return false;
+    // MPEG-2 input is copied to move trailing headers to the next input.
+    if (mCodec == VideoCodec::MPEG2 &&
+        buffer.size + mMpeg2Headers.size() <= mInputBufferSize) {
+        return true;
+    }
     const off_t size = lseek(buffer.dmabuf.handle()->data[0], 0, SEEK_END);
     return size > 0 && static_cast<size_t>(size) < mInputBufferSize;
 }
@@ -792,6 +825,7 @@ bool V4L2Decoder::queueInputCopy() {
     }
 
     const size_t size = request.buffer->size;
+    size_t bytesUsed = size;
     {
         C2ReadView src = request.buffer->dmabuf.map().get();
         C2WriteView dst = block->map().get();
@@ -802,16 +836,35 @@ bool V4L2Decoder::queueInputCopy() {
             onError();
             return false;
         }
-        memcpy(dst.data(), src.data(), size);
+        if (mCodec == VideoCodec::MPEG2) {
+            const size_t split = mpeg2TrailingHeaders(src.data(), size);
+            const size_t carried = mMpeg2Headers.size();
+            if (carried + split > dst.capacity()) {
+                ALOGW("No room for %zu bytes of MPEG-2 headers: dropped", carried);
+                mMpeg2Headers.clear();
+            }
+            if (!mMpeg2Headers.empty()) memcpy(dst.data(), mMpeg2Headers.data(), carried);
+            bytesUsed = mMpeg2Headers.size() + split;
+            memcpy(dst.data() + mMpeg2Headers.size(), src.data(), split);
+            mMpeg2Headers.assign(src.data() + split, src.data() + size);
+        } else {
+            memcpy(dst.data(), src.data(), size);
+        }
+        // Clear what an earlier, longer input left in this block.
+        if (mInputCopyUsed[index] > bytesUsed) {
+            memset(dst.data() + bytesUsed, 0,
+                   std::min<size_t>(mInputCopyUsed[index], dst.capacity()) - bytesUsed);
+        }
+        mInputCopyUsed[index] = bytesUsed;
     }
 
     const int fd = block->handle()->data[0];
     if (auto id = getDmabufId(fd)) mLastDmaBufferId[index] = *id;
 
-    ALOGV("QBUF copied input to input queue, bitstreamId=%d, size=%zu", bitstreamId, size);
+    ALOGV("QBUF copied input to input queue, bitstreamId=%d, size=%zu", bitstreamId, bytesUsed);
     inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
     inputBuffer->setPlaneDataOffset(0, 0);
-    inputBuffer->setPlaneBytesUsed(0, size);
+    inputBuffer->setPlaneBytesUsed(0, bytesUsed);
     if (!std::move(*inputBuffer).queueDMABuf({fd})) {
         ALOGE("%s(): Failed to QBUF to input queue, bitstreamId=%d", __func__, bitstreamId);
         std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
@@ -827,6 +880,7 @@ void V4L2Decoder::flush() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    mMpeg2Headers.clear();
     if (mState == State::Idle) {
         ALOGV("Nothing need to flush, ignore.");
         return;
