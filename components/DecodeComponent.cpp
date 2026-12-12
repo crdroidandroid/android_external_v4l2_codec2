@@ -22,6 +22,7 @@
 #include <C2.h>
 #include <C2AllocatorGralloc.h>
 #include <C2PlatformSupport.h>
+#include <unistd.h>
 #include <Codec2Mapper.h>
 #include <SimpleC2Interface.h>
 #include <base/bind.h>
@@ -412,6 +413,19 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
             reportError(C2_OMITTED);
             return nullptr;
         }
+        // The decoder's UBWC buffers come from a pool of our own; the
+        // client's pool (a Surface's BufferQueue, or CCodec's) only provides
+        // the linear copies it gets.
+        if (!mUbwcBlockPool) {
+            status = CreateCodec2BlockPool(C2PlatformAllocatorStore::GRALLOC,
+                                           weak_from_this().lock(), &mUbwcBlockPool);
+            if (status != C2_OK || !mUbwcBlockPool) {
+                ALOGE("Cannot create the UBWC block pool: %d", status);
+                reportError(status != C2_OK ? status : C2_CORRUPTED);
+                return nullptr;
+            }
+        }
+        blockPool = mUbwcBlockPool;
     }
     return VideoFramePool::Create(std::move(blockPool), numBuffers, size, pixelFormat, mIsSecure,
                                   mDecoderTaskRunner);
@@ -533,6 +547,7 @@ void DecodeComponent::stopTask() {
     mCurrentHdrStatic.reset();
     mSeiHdr10Plus.clear();
     mLastCodedAspects.reset();
+    mUbwcBlockPool.reset();
 
     releaseTask();
 }
@@ -1041,9 +1056,15 @@ std::optional<C2ConstGraphicBlock> DecodeComponent::convertFromUbwc(
         const C2ConstGraphicBlock& src, bool interlaced, bool bob) {
     if (!mOutputBlockPool || !mUbwcConverter) return std::nullopt;
     std::shared_ptr<C2GraphicBlock> dst;
-    c2_status_t err = mOutputBlockPool->fetchGraphicBlock(
-            src.width(), src.height(), HAL_PIXEL_FORMAT_YCBCR_420_888,
-            C2MemoryUsage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE), &dst);
+    // A Surface may still hold its buffers for a while: wait up to a second.
+    c2_status_t err = C2_OK;
+    for (int i = 0; i < 200; i++) {
+        err = mOutputBlockPool->fetchGraphicBlock(
+                src.width(), src.height(), HAL_PIXEL_FORMAT_YCBCR_420_888,
+                C2MemoryUsage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE), &dst);
+        if (err != C2_BLOCKING && err != C2_TIMED_OUT) break;
+        ::usleep(5000);
+    }
     if (err != C2_OK || !dst) {
         ALOGE("No linear block for a UBWC frame (%d)", err);
         return std::nullopt;
