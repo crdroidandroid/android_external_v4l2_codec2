@@ -552,10 +552,12 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
                     .withConstValue(new C2StreamBufferTypeSetting::input(0u, C2BufferData::GRAPHIC))
                     .build());
 
-    // Linear input: the standard node takes linear NV12 only, and RGB surfaces are converted on
-    // the CPU, which cannot read UBWC. QTI gralloc never allocates UBWC for CPU-readable buffers.
-    const uint64_t inputUsage = static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER) |
-                                static_cast<uint64_t>(C2MemoryUsage::CPU_READ);
+    // No CPU read usage on the input Surface: with SW_READ_OFTEN in the consumer usage the camera
+    // HAL never returns the video stream buffers of a high-speed (120/240 fps) session, so slow
+    // motion stalls before the first frame. Camera frames still come as linear Venus NV12 and go
+    // to the device directly; RGB surfaces (screen recording) are still mapped and converted on
+    // the CPU, which QTI gralloc allows without the usage bit.
+    const uint64_t inputUsage = static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER);
     addParameter(DefineParam(mInputMemoryUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
                          .withConstValue(new C2StreamUsageTuning::input(0u, inputUsage))
                          .build());
