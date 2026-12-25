@@ -43,14 +43,13 @@ C2R HdrDynamicInfoSetter(bool /* mayBlock */, C2InterfaceHelper::C2P<T>& /* me *
 
 constexpr size_t k1080pArea = 1920 * 1088;
 constexpr size_t k4KArea = 3840 * 2160;
-// Input bitstream buffer size for up to 1080p streams.
-// Set it to 2MB since it is possible for the encoded bitstream to exceed the size of 1MB
-// when using higher bitrates, like 1Mb/s on slower devices. Also, this brings up compability
-// with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
-// https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
-constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
-// Input bitstream buffer size for up to 4k streams.
-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
+// Input bitstream buffer size for up to 1080p streams: more than an uncompressed 8-bit frame.
+// Every one of the 16 input buffers is mapped into the video core's address space, which all
+// sessions share, so larger ones limit how many decoders can run at the same time.
+constexpr size_t kInputBufferSizeFor1080p = 4 * 1024 * 1024;  // 4MB
+// Input bitstream buffer size for up to 4k streams. A client with larger frames raises it with
+// KEY_MAX_INPUT_SIZE.
+constexpr size_t kInputBufferSizeFor4K = 2 * kInputBufferSizeFor1080p;
 
 size_t calculateInputBufferSize(size_t area) {
     if (area > k4KArea) {
